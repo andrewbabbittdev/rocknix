@@ -1,0 +1,1624 @@
+diff --git a/engine/gfx/nvn/nvn_program.c b/engine/gfx/nvn/nvn_program.c
+index bc958d0..7abee4a 100644
+--- a/engine/gfx/nvn/nvn_program.c
++++ b/engine/gfx/nvn/nvn_program.c
+@@ -100,6 +100,10 @@ int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
+ }
+ // The Android frame replayer (vka_replay.c): a captured program's stage keys (its shader data is not in the capture)
+ void nvn_prog_keys_set(const prog_t *p, const uint8_t key[6][8], uint8_t ok) { prog_keys_t *k = pk_get(p, 1); memcpy(k->key, key, sizeof k->key); k->ok = ok; }
++#ifdef NX_LINUX
++// Capture while NVN guarantees the control section and keys_hash has verified the code is readable.
++void rocknix_nvn_capture(const uint8_t md[8], const NVNshaderData *sd);
++#endif
+ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
+     prog_t *o = (prog_t *)p;
+     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
+@@ -111,7 +115,13 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData
+     prog_keys_t *k = pk_get(o, 1);
+     k->ok = 0; k->owner = o;   // the record's owner (nvn_pk_may_drop)
+     for (int i = 0; i < n; i++) {
+-        if (keys_hash(&sd[i], 1, k->key[i])) { k->ok |= (uint8_t)(1u << i); nvn_tf_ctl_note(k->key[i], sd[i].control); /* transform feedback layout (above) */ }
++        if (keys_hash(&sd[i], 1, k->key[i])) {
++            k->ok |= (uint8_t)(1u << i);
++            nvn_tf_ctl_note(k->key[i], sd[i].control);
++#ifdef NX_LINUX
++            rocknix_nvn_capture(k->key[i], &sd[i]);
++#endif
++        }
+         // Diagnostic: trace the loader of selected shader keys (comma-separated hex).
+         if (trace && (k->ok & (1u << i))) {
+             char key[17]; for (int j = 0; j < 8; j++) snprintf(key + j * 2, 3, "%02x", k->key[i][j]);
+diff --git a/engine/gfx/vk_android/vka_guest.c b/engine/gfx/vk_android/vka_guest.c
+index 06a9687..2ad1d1d 100644
+--- a/engine/gfx/vk_android/vka_guest.c
++++ b/engine/gfx/vk_android/vka_guest.c
+@@ -13,6 +13,12 @@ static PFN_vkGetDeviceProcAddr real_gdpa;
+ static PFN_vkCreateInstance create_instance;
+ static PFN_vkEnumerateInstanceExtensionProperties enumerate_extensions;
+ static PFN_vkEnumerateInstanceVersion enumerate_instance_version;
++#ifdef NX_LINUX
++extern int nx_linux_vk_instance_exts(const char **out, int max);
++extern int nx_linux_vk_surface(ANativeWindow *w, void *instance, void *surface_out);
++static const char *linux_exts[16], *linux_surface_ext;
++static int linux_ext_count;
++#endif
+ static PFN_vkCreateGraphicsPipelines compile_pipelines __attribute__((used));  // read by the entry below
+ 
+ // KH2 draws on a 72 KiB nn::os fiber. A cold Android pipeline compile may use
+@@ -87,8 +93,15 @@ static void load_noalloc(void);
+ static void load_proxy(void);
+ static void open_loader(void) {
+     loader = vka_driver_open();
++#ifdef NX_LINUX
++    if (!loader) loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++    linux_ext_count = nx_linux_vk_instance_exts(linux_exts, 16);
++    for (int k = 0; k < linux_ext_count; k++)
++        if (strcmp(linux_exts[k], VK_KHR_SURFACE_EXTENSION_NAME) && strstr(linux_exts[k], "_surface")) linux_surface_ext = linux_exts[k];
++    if (!linux_surface_ext) die("[RED] guest Vulkan: no SDL surface extension");
++#endif
+     if (!loader) loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+-    if (!loader) die("[RED] guest Vulkan: cannot open Android's Vulkan loader: %s", dlerror());
++    if (!loader) die("[RED] guest Vulkan: cannot open Vulkan loader: %s", dlerror());
+     gipa = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+     create_instance = (PFN_vkCreateInstance)dlsym(loader, "vkCreateInstance");
+     enumerate_extensions = (PFN_vkEnumerateInstanceExtensionProperties)dlsym(loader, "vkEnumerateInstanceExtensionProperties");
+@@ -108,23 +121,56 @@ static void open_loader(void) {
+     enumerate_instance_version = (PFN_vkEnumerateInstanceVersion)gipa(NULL, "vkEnumerateInstanceVersion");
+     load_noalloc();
+     load_proxy();
++#ifdef NX_LINUX
++    VLOG("guest Vulkan: Linux loader (%s), mapping VI to %s", vka_driver_tag() ? vka_driver_tag() : "system", linux_surface_ext);
++#else
+     VLOG("guest Vulkan: Android loader (%s), mapping VI surfaces to the game window", vka_driver_tag() ? vka_driver_tag() : "system");
++#endif
+ }
+ 
+ static VkResult enumerate(const char *layer, uint32_t *count, VkExtensionProperties *props) {
+     VkResult r = enumerate_extensions(layer, count, props);
+-    if (props && (r == VK_SUCCESS || r == VK_INCOMPLETE)) guest_extension_names(props, *count);
++    if (props && (r == VK_SUCCESS || r == VK_INCOMPLETE)) {
++#ifdef NX_LINUX
++        for (uint32_t k = 0; k < *count; k++) if (!strcmp(props[k].extensionName, linux_surface_ext)) {
++            strcpy(props[k].extensionName, VK_NN_VI_SURFACE_EXTENSION_NAME);
++            props[k].specVersion = VK_NN_VI_SURFACE_SPEC_VERSION;
++        }
++#else
++        guest_extension_names(props, *count);
++#endif
++    }
+     return r;
+ }
+ 
+ static VkResult create(const VkInstanceCreateInfo *in, const VkAllocationCallbacks *alloc, VkInstance *instance) {
+-    const char *local[8], **names = local;
+-    if (in->enabledExtensionCount > sizeof local / sizeof *local) {
+-        names = malloc((size_t)in->enabledExtensionCount * sizeof *names);
++    const char *local[24], **names = local;
++    size_t capacity = in->enabledExtensionCount;
++#ifdef NX_LINUX
++    capacity += linux_ext_count;
++#endif
++    if (capacity > sizeof local / sizeof *local) {
++        names = malloc(capacity * sizeof *names);
+         if (!names) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+-    for (uint32_t i = 0; i < in->enabledExtensionCount; ++i) names[i] = android_extension_name(in->ppEnabledExtensionNames[i]);
+     VkInstanceCreateInfo ci = *in;
++#ifdef NX_LINUX
++    uint32_t n = 0;
++    int vi = 0;
++    for (uint32_t i = 0; i < in->enabledExtensionCount; i++) {
++        const char *name = in->ppEnabledExtensionNames[i];
++        if (!strcmp(name, VK_NN_VI_SURFACE_EXTENSION_NAME)) { vi = 1; continue; }
++        names[n++] = name;
++    }
++    if (vi) for (int k = 0; k < linux_ext_count; k++) {
++        uint32_t i = 0;
++        while (i < n && strcmp(names[i], linux_exts[k])) i++;
++        if (i == n) names[n++] = linux_exts[k];
++    }
++    ci.enabledExtensionCount = n;
++#else
++    for (uint32_t i = 0; i < in->enabledExtensionCount; ++i) names[i] = android_extension_name(in->ppEnabledExtensionNames[i]);
++#endif
+     ci.ppEnabledExtensionNames = names;
+     VkApplicationInfo app;
+     uint32_t loader_api = VK_API_VERSION_1_0;
+@@ -163,11 +209,19 @@ typedef struct GSwap {
+     uint32_t n; VkImage proxy[GMAX]; VkDeviceMemory mem[GMAX]; VkFence done[GMAX]; int busy[GMAX];
+     uint32_t family; VkQueue cq; VkCommandPool pool; VkCommandBuffer cb[GMAX];
+     uint32_t turn, real_of[GMAX];   // the guest's next image; the real image each guest image was acquired from
++#ifdef NX_LINUX
++    VkExtent2D real_extent;
++    uint64_t serial, acquired_serial[GMAX];
++    uint32_t next_proxy, acquired_real[GMAX];
++    int acquired[GMAX];
++#endif
+ } GSwap;
+ static GSurf *surfaces; static GSwap *swaps;
+ static pthread_mutex_t present_mu = PTHREAD_MUTEX_INITIALIZER;   // the surface / swapchain lists and every real swapchain call but the acquire
++#ifndef NX_LINUX
+ static int crop_applied;  // reset on swapchain creation, even for a recycled native window
+ static guest_crop_rect last_crop;
++#endif
+ static struct { VkQueue q; uint32_t family; pthread_mutex_t mu; } queues[16] = {[0 ... 15] = {.mu = PTHREAD_MUTEX_INITIALIZER}}; static _Atomic unsigned nqueues;
+ static pthread_mutex_t other_queue_mu = PTHREAD_MUTEX_INITIALIZER;   // a queue not from vkGetDeviceQueue
+ static pthread_mutex_t *queue_lock(VkQueue q) {
+@@ -180,12 +234,20 @@ static pthread_mutex_t *queue_lock(VkQueue q) {
+     X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCreateFence) X(vkDestroyFence) X(vkResetFences) \
+     X(vkGetPhysicalDeviceMemoryProperties) \
+     X(vkGetPhysicalDeviceQueueFamilyProperties)
++#ifdef NX_LINUX
++static PFN_vkCmdBlitImage px_vkCmdBlitImage;
++static PFN_vkGetPhysicalDeviceFormatProperties px_vkGetPhysicalDeviceFormatProperties;
++#endif
+ #define PX_DECL(f) static PFN_##f px_##f;
+ PROXY_FNS(PX_DECL)
+ #undef PX_DECL
+ static void load_proxy(void) {
+ #define PX_LOAD(f) px_##f = (PFN_##f)dlsym(loader, #f); if (!px_##f) die("[RED] guest Vulkan: selected loader lacks " #f);
+     PROXY_FNS(PX_LOAD)
++#ifdef NX_LINUX
++    PX_LOAD(vkCmdBlitImage)
++    PX_LOAD(vkGetPhysicalDeviceFormatProperties)
++#endif
+ #undef PX_LOAD
+ }
+ static GSurf *surf_of(VkSurfaceKHR h) { for (GSurf *s = surfaces; s; s = s->next) if ((uint64_t)(uintptr_t)s == (uint64_t)h) return s; return NULL; }
+@@ -221,32 +283,72 @@ static int surf_window(GSurf *g) {
+     for (GSwap *s = swaps; s; s = s->next) if (s->surf == g && s->real) swap_drop_real(s);   // made on the old window
+     if (g->real) real_vkDestroySurfaceKHR(g->inst, g->real, NULL);
+     g->real = VK_NULL_HANDLE;
++#ifdef NX_LINUX
++    FP_IN; VkResult r = nx_linux_vk_surface(w, g->inst, &g->real) ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS; FP_OUT;
++#else
+     PFN_vkCreateAndroidSurfaceKHR fn = (PFN_vkCreateAndroidSurfaceKHR)gipa(g->inst, "vkCreateAndroidSurfaceKHR");
+     VkAndroidSurfaceCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = w};
+     FP_IN; VkResult r = fn ? fn(g->inst, &ci, NULL, &g->real) : VK_ERROR_EXTENSION_NOT_PRESENT; FP_OUT;
++#endif
+     ANativeWindow_release(w); vka_guest_end_wsi();
+     if (r != VK_SUCCESS) { g->real = VK_NULL_HANDLE; VRED("guest Vulkan: the Android surface on window %p: %d", (void *)w, r); return 0; }
+     static int n; if (n++ < 8) VLOG("guest surface: Android surface on window %p (window generation %llu)", (void *)w, (unsigned long long)e);
+     g->epoch = e;
+     return 1;
+ }
++#ifdef NX_LINUX
++static VkExtent2D linux_extent(const VkSurfaceCapabilitiesKHR *caps, ANativeWindow *w, VkExtent2D fallback) {
++    if (caps->currentExtent.width != UINT32_MAX) return caps->currentExtent;
++    int width = ANativeWindow_getWidth(w), height = ANativeWindow_getHeight(w);
++    VkExtent2D ext = {width > 0 ? (uint32_t)width : fallback.width, height > 0 ? (uint32_t)height : fallback.height};
++    if (ext.width < caps->minImageExtent.width) ext.width = caps->minImageExtent.width;
++    if (ext.height < caps->minImageExtent.height) ext.height = caps->minImageExtent.height;
++    if (ext.width > caps->maxImageExtent.width) ext.width = caps->maxImageExtent.width;
++    if (ext.height > caps->maxImageExtent.height) ext.height = caps->maxImageExtent.height;
++    return ext;
++}
++#endif
+ // The real swapchain on the current window, as many images as the guest asked for; under present_mu. 0: no window now
+ static int swap_window(GSwap *s) {
+     if (!surf_window(s->surf)) return 0;
+     if (s->real && s->epoch == s->surf->epoch) return 1;
+     if (s->real) swap_drop_real(s);
+     uint64_t e = s->surf->epoch;
+-    if (!vka_guest_begin_wsi(e)) return 0;
++    ANativeWindow *win = vka_guest_begin_wsi(e);
++    if (!win) return 0;
+     VkSwapchainCreateInfoKHR ci = s->ci;
++#ifdef NX_LINUX
++    uint32_t families[16], nf = 0;
++#endif
+     ci.surface = s->surf->real; ci.oldSwapchain = VK_NULL_HANDLE; ci.minImageCount = s->want_min;
+     ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     uint32_t least = 1;   // the fewest images worth asking Android for
+     if (last_physical) {   // Android lists IDENTITY / rotations and OPAQUE / INHERIT; a Switch game may ask for a transform or alpha the Android surface lacks
+         VkSurfaceCapabilitiesKHR caps;
+         if (real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(last_physical, ci.surface, &caps) == VK_SUCCESS) {
++#ifdef NX_LINUX
++            ci.imageExtent = linux_extent(&caps, win, ci.imageExtent);
++            if (ci.minImageCount < caps.minImageCount) ci.minImageCount = caps.minImageCount;
++            if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
++            ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++            if (!ci.imageExtent.width || !ci.imageExtent.height || !(caps.supportedUsageFlags & ci.imageUsage)) {
++                vka_guest_end_wsi(); VRED("guest swapchain: Linux surface has no usable extent or transfer destination"); return 0;
++            }
++            for (unsigned k = 0, nq = atomic_load(&nqueues); k < nq; k++) {
++                uint32_t j = 0;
++                while (j < nf && families[j] != queues[k].family) j++;
++                if (j == nf) families[nf++] = queues[k].family;
++            }
++            if (nf > 1) { ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT; ci.queueFamilyIndexCount = nf; ci.pQueueFamilyIndices = families; }
++#endif
+             if (!(caps.supportedTransforms & ci.preTransform)) ci.preTransform = caps.currentTransform;
+             if (!(caps.supportedCompositeAlpha & ci.compositeAlpha))
++#ifdef NX_LINUX
++                ci.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR :
++                    (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & (0u - caps.supportedCompositeAlpha));
++#else
+                 ci.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++#endif
+             // The surface's minimum is above the guest's ask (Android 15 and later: 4): asking for fewer is outside the spec and gives no fewer images
+             if (caps.minImageCount > s->asked) { least = caps.minImageCount; if (ci.minImageCount < least) ci.minImageCount = least; }
+             if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) VRED("guest swapchain: the Android surface lists no transfer destination use (0x%x)", caps.supportedUsageFlags);
+@@ -257,6 +359,9 @@ static int swap_window(GSwap *s) {
+     FP_IN; VkResult r = real_vkCreateSwapchainKHR(s->dev, &ci, NULL, &s->real); FP_OUT;
+     // The Switch gives exactly the images asked for. Android's WSI adds the compositor's undequeued buffers: ask for fewer until the count matches (crash with a 4th image, 2026-11-30)
+     uint32_t n = 0;
++#ifdef NX_LINUX
++    if (r == VK_SUCCESS) r = real_vkGetSwapchainImagesKHR(s->dev, s->real, &n, NULL);
++#else
+     for (int tries = 0; r == VK_SUCCESS && tries < 4; tries++) {
+         n = 0; real_vkGetSwapchainImagesKHR(s->dev, s->real, &n, NULL);
+         VLOG("guest swapchain: %u images for minImageCount %u (game asked %u)", n, ci.minImageCount, s->asked);
+@@ -266,7 +371,8 @@ static int swap_window(GSwap *s) {
+         ci.minImageCount = want;
+         FP_IN; r = real_vkCreateSwapchainKHR(s->dev, &ci, NULL, &s->real); FP_OUT;
+     }
+-    if (r == VK_SUCCESS && (!n || n > GMAX)) { real_vkDestroySwapchainKHR(s->dev, s->real, NULL); r = VK_ERROR_INITIALIZATION_FAILED; }
++#endif
++    if (r == VK_SUCCESS && (!n || n > GMAX)) { real_vkDestroySwapchainKHR(s->dev, s->real, NULL); s->real = VK_NULL_HANDLE; r = VK_ERROR_INITIALIZATION_FAILED; }
+     if (r == VK_SUCCESS) { s->nreal = n; real_vkGetSwapchainImagesKHR(s->dev, s->real, &s->nreal, s->img); }
+     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+     for (uint32_t i = 0; r == VK_SUCCESS && i < s->nreal; i++) {
+@@ -275,12 +381,19 @@ static int swap_window(GSwap *s) {
+     }
+     VLOG("guest vkCreateSwapchainKHR: %d (%ux%u, format %d, %u images, transform 0x%x, present mode %d; Android swapchain under the guest's)", r, ci.imageExtent.width, ci.imageExtent.height,
+          ci.imageFormat, s->nreal, ci.preTransform, ci.presentMode);
++#ifndef NX_LINUX
+     crop_applied = 0;  // WSI may reconfigure the producer, including on a failed replacement
++#endif
+     vka_guest_end_wsi();
+     if (r != VK_SUCCESS) { if (s->real) swap_drop_real(s); s->real = VK_NULL_HANDLE; return 0; }
+     s->want_min = ci.minImageCount; s->epoch = e;
++#ifdef NX_LINUX
++    s->real_extent = ci.imageExtent; ++s->serial;
++    VLOG("guest swapchain: Linux %u real images for %u guest images, %ux%u", s->nreal, s->n, ci.imageExtent.width, ci.imageExtent.height);
++#else
+     if (s->nreal < s->n) VRED("guest swapchain: %u Android images for the guest's %u", s->nreal, s->n);
+     else if (s->nreal > s->n) VLOG("guest swapchain: %u Android images for the guest's %u (the guest gets its own in turn)", s->nreal, s->n);
++#endif
+     return 1;
+ }
+ 
+@@ -391,12 +504,29 @@ SURFACE_QUERY(vkGetPhysicalDeviceSurfaceSupportKHR, (VkPhysicalDevice d, uint32_
+ static VkResult guest_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice d, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *out) {
+     pthread_mutex_lock(&present_mu);
+     GSurf *g = surf_of(s); VkResult r = VK_ERROR_SURFACE_LOST_KHR;
++#ifdef NX_LINUX
++    if (g && surf_window(g)) {
++        ANativeWindow *w = vka_guest_begin_wsi(g->epoch);
++        if (w) {
++            r = real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d, g->real, out);
++            if (r == VK_SUCCESS) {
++                out->currentExtent = linux_extent(out, w, (VkExtent2D){1280, 720});
++                if (out->minImageCount > 2) out->minImageCount = 2;
++                out->maxImageCount = 3;
++            }
++            vka_guest_end_wsi();
++        }
++    }
++#else
+     if (g && surf_window(g) && vka_guest_begin_wsi(g->epoch)) { r = real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(d, g->real, out); vka_guest_end_wsi(); }
++#endif
+     pthread_mutex_unlock(&present_mu);
++#ifndef NX_LINUX
+     if (r == VK_SUCCESS && out->minImageCount > 3) {
+         static int told; if (!told++) VLOG("guest surface caps for the guest: images from 3 (Android %u)", out->minImageCount);
+         out->minImageCount = 3;
+     }
++#endif
+     return r;
+ }
+ SURFACE_QUERY(vkGetPhysicalDeviceSurfaceFormatsKHR, (VkPhysicalDevice d, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *out), (d, rs, n, out))
+@@ -405,10 +535,15 @@ SURFACE_QUERY(vkGetPhysicalDeviceSurfacePresentModesKHR, (VkPhysicalDevice d, Vk
+ 
+ // A real image for s on the current window, made again if the window changed. idx: the real index. sem / fence: what the acquire signals.
+ // VK_NOT_READY: no window now (the caller waits). Called without present_mu, takes it to (re)make the swapchain
+-static VkResult real_acquire(GSwap *s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *idx) {
++static VkResult real_acquire(GSwap *s, uint64_t timeout, VkSemaphore sem, VkFence f, uint32_t *idx, uint64_t *serial) {
+     pthread_mutex_lock(&present_mu);
+     int ok = swap_window(s);
+     VkSwapchainKHR real = s->real; uint64_t e = s->epoch;
++#ifdef NX_LINUX
++    if (serial) *serial = s->serial;
++#else
++    (void)serial;
++#endif
+     pthread_mutex_unlock(&present_mu);
+     if (!ok) return VK_NOT_READY;
+     if (!vka_guest_begin_wsi(e)) return VK_NOT_READY;
+@@ -432,11 +567,34 @@ static VkResult guest_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR h, uint64
+     for (;;) {
+         uint64_t spent = now_ns() - start, left = timeout == UINT64_MAX ? UINT64_MAX : timeout > spent ? timeout - spent : 0;
+         uint32_t j = 0;
++#ifdef NX_LINUX
++        uint32_t slot = UINT32_MAX;
++        uint64_t serial = 0;
++        pthread_mutex_lock(&present_mu);
++        for (uint32_t k = 0; k < s->n; k++) {
++            uint32_t i = (s->next_proxy + k) % s->n;
++            if (!s->acquired[i]) { slot = i; s->acquired[i] = 1; s->next_proxy = (i + 1) % s->n; break; }
++        }
++        pthread_mutex_unlock(&present_mu);
++        if (slot == UINT32_MAX) {
++            if (timeout != UINT64_MAX && now_ns() - start >= timeout) return timeout ? VK_TIMEOUT : VK_NOT_READY;
++            wait_window(); continue;
++        }
++#endif
+         // An infinite acquire on a disappearing window must not deadlock surfaceDestroyed: the driver is asked in slices
+-        VkResult r = real_acquire(s, left < slice ? left : slice, sem, f, &j);
++#ifdef NX_LINUX
++        VkResult r = real_acquire(s, left < slice ? left : slice, sem, f, &j, &serial);
++#else
++        VkResult r = real_acquire(s, left < slice ? left : slice, sem, f, &j, NULL);
++#endif
+         if (r == VK_SUCCESS) {
+             pthread_mutex_lock(&present_mu);
++#ifdef NX_LINUX
++            uint32_t i = slot;
++            s->acquired_real[i] = j; s->acquired_serial[i] = serial;
++#else
+             uint32_t i = s->turn++ % s->n;   // in turn, as the Switch gives them: Android may have more real images than the guest
++#endif
+             s->real_of[i] = j;
+             if (s->busy[i]) { FP_IN; fpreal_vkWaitForFences(s->dev, 1, &s->done[i], VK_TRUE, UINT64_MAX); FP_OUT; }   // the last copy out of this image (a present after a window change)
+             pthread_mutex_unlock(&present_mu);
+@@ -444,8 +602,11 @@ static VkResult guest_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR h, uint64
+             *image = i;
+             return VK_SUCCESS;
+         }
++#ifdef NX_LINUX
++        pthread_mutex_lock(&present_mu); s->acquired[slot] = 0; pthread_mutex_unlock(&present_mu);
++#endif
+         if (r != VK_TIMEOUT && r != VK_NOT_READY) return r;
+-        if (timeout != UINT64_MAX && now_ns() - start >= timeout) return VK_TIMEOUT;
++        if (timeout != UINT64_MAX && now_ns() - start >= timeout) return timeout ? VK_TIMEOUT : VK_NOT_READY;
+         if (r == VK_NOT_READY) { if (!waiting++) VLOG("guest vkAcquireNextImageKHR: no window: waiting for one"); wait_window(); }
+     }
+ }
+@@ -489,7 +650,11 @@ static VkResult copy_submit(GSwap *s, VkQueue q, uint32_t i, uint32_t j, const V
+         VkQueueFamilyProperties fp[16]; uint32_t nf = 16;
+         px_vkGetPhysicalDeviceQueueFamilyProperties(last_physical, &nf, fp);
+         uint32_t fam = UINT32_MAX; VkQueue cq = VK_NULL_HANDLE; unsigned nq = atomic_load(&nqueues);
++#ifdef NX_LINUX
++        const VkQueueFlags runs = VK_QUEUE_GRAPHICS_BIT;
++#else
+         const VkQueueFlags runs = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
++#endif
+         for (unsigned k = 0; k < nq; k++) if (queues[k].q == q && queues[k].family < nf && (fp[queues[k].family].queueFlags & runs)) { cq = q; fam = queues[k].family; }
+         for (unsigned k = 0; k < nq && !cq; k++) if (queues[k].family < nf && (fp[queues[k].family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { cq = queues[k].q; fam = queues[k].family; }
+         if (!cq) { VRED("guest present: no queue of the game's runs transfer commands (present queue %p)", (void *)q); return VK_ERROR_INITIALIZATION_FAILED; }
+@@ -512,9 +677,27 @@ static VkResult copy_submit(GSwap *s, VkQueue q, uint32_t i, uint32_t j, const V
+     px_vkBeginCommandBuffer(cb, &bi);
+     barrier(cb, s->proxy[i], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+     barrier(cb, s->img[j], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-    VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+-                      .extent = {s->ci.imageExtent.width, s->ci.imageExtent.height, 1}};
+-    px_vkCmdCopyImage(cb, s->proxy[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->img[j], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
++#ifdef NX_LINUX
++    int xywh[4]; dm_vi_layer_crop(xywh);
++    guest_crop_rect rect = guest_buffer_crop(xywh, s->ci.imageExtent.width, s->ci.imageExtent.height);
++    if (rect.right || s->ci.imageExtent.width != s->real_extent.width || s->ci.imageExtent.height != s->real_extent.height) {
++        if (!rect.right) rect = (guest_crop_rect){0, 0, s->ci.imageExtent.width, s->ci.imageExtent.height};
++        VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++            .srcOffsets = {{rect.left, rect.top, 0}, {rect.right, rect.bottom, 1}},
++            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++            .dstOffsets = {{0, 0, 0}, {s->real_extent.width, s->real_extent.height, 1}}};
++        VkFormatProperties fp; px_vkGetPhysicalDeviceFormatProperties(last_physical, s->ci.imageFormat, &fp);
++        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++        if ((fp.optimalTilingFeatures & need) != need) { px_vkEndCommandBuffer(cb); VRED("guest present: format %d cannot blit", s->ci.imageFormat); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
++        VkFilter filter = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++        px_vkCmdBlitImage(cb, s->proxy[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->img[j], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
++    } else
++#endif
++    {
++        VkImageCopy rg = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                          .extent = {s->ci.imageExtent.width, s->ci.imageExtent.height, 1}};
++        px_vkCmdCopyImage(cb, s->proxy[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->img[j], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
++    }
+     barrier(cb, s->img[j], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+     barrier(cb, s->proxy[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, 0, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+     px_vkEndCommandBuffer(cb);
+@@ -548,13 +731,17 @@ static VkResult guest_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info)
+     // The guest's image i goes to the real image its acquire took. After a window change that real image is not acquired: the host takes one
+     // itself (its own semaphore), waiting for a window as the acquire does
+     int same = s->real && s->epoch == s->surf->epoch && s->epoch == now_epoch();
++#ifdef NX_LINUX
++    same = same && s->acquired[i] && s->acquired_serial[i] == s->serial && s->acquired_real[i] < s->nreal;
++    if (same) j = s->acquired_real[i];
++#endif
+     if (!same) {
+         static int waits;
+         for (;;) {
+             VkSemaphore sem = VK_NULL_HANDLE;
+             if (swap_window(s)) { sem = s->acq[s->acq_at++ % s->nreal]; }
+             pthread_mutex_unlock(&present_mu);
+-            r = sem ? real_acquire(s, 16000000, sem, VK_NULL_HANDLE, &j) : VK_NOT_READY;
++            r = sem ? real_acquire(s, 16000000, sem, VK_NULL_HANDLE, &j, NULL) : VK_NOT_READY;
+             pthread_mutex_lock(&present_mu);
+             if (r == VK_SUCCESS) { own = sem; break; }
+             if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
+@@ -575,6 +762,7 @@ static VkResult guest_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info)
+         goto done;
+     }
+     if (r == VK_SUCCESS) {
++#ifndef NX_LINUX
+         // The Android swapchain scales the queued source rectangle to the window. Do not redraw or resize the guest image
+         int xywh[4]; dm_vi_layer_crop(xywh);
+         guest_crop_rect rect = guest_buffer_crop(xywh, s->ci.imageExtent.width, s->ci.imageExtent.height);
+@@ -583,6 +771,7 @@ static VkResult guest_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info)
+             if (err) VRED("guest VI buffer crop rejected: %d", err);
+             else { last_crop = rect; crop_applied = 1; VLOG("guest VI source [%d,%d..%d,%d] on %ux%u (empty = full)", rect.left, rect.top, rect.right, rect.bottom, s->ci.imageExtent.width, s->ci.imageExtent.height); }
+         }
++#endif
+         r = copy_submit(s, q, i, j, info, own);
+         if (r == VK_SUCCESS) {
+             VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &s->copied[j],
+@@ -601,6 +790,9 @@ static VkResult guest_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *info)
+         if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) r = VK_SUCCESS;
+     }
+ done:
++#ifdef NX_LINUX
++    if (s) s->acquired[i] = 0;
++#endif
+     pthread_mutex_unlock(&present_mu);
+     if (info->pResults) info->pResults[0] = r;
+     if (r == VK_SUCCESS) {
+diff --git a/engine/gfx/vk_android/vka_shader.c b/engine/gfx/vk_android/vka_shader.c
+index 4dba341..08800e5 100644
+--- a/engine/gfx/vk_android/vka_shader.c
++++ b/engine/gfx/vk_android/vka_shader.c
+@@ -201,6 +201,101 @@ static int lib_load(void) {
+     if (ck && atoi(ck)) vka_shlib_check_all(&g_lib);
+     return 1;
+ }
++#ifdef NX_LINUX
++// Experimental mode: save readable NVN stages at SetShaders, not from a
++// replay program whose control pointer might have expired. No retained
++// control copies and no changes to the game's shader binding or draw path.
++static const char *rk_dump_dir;
++static pthread_once_t rk_dump_once = PTHREAD_ONCE_INIT;
++static pthread_mutex_t rk_dump_mu = PTHREAD_MUTEX_INITIALIZER;
++enum { RK_DUMP_SLOTS = 8192, RK_DUMP_LIMIT = 256 * 1024 * 1024 };
++static uint64_t rk_seen[RK_DUMP_SLOTS];
++static uint64_t rk_dump_bytes;
++static unsigned rk_errors;
++static void rk_dump_init(void) {
++    const char *dir = getenv("DM_ROCKNIX_NVN_CAPTURE");
++    if (dir && *dir && strcmp(dir, "0")) {
++        struct stat st;
++        if (!stat(dir, &st) && S_ISDIR(st.st_mode)) {
++            rk_dump_dir = dir;
++            VLOG("Rocknix NVN capture: enabled (%s)", dir);
++        } else VRED("Rocknix NVN capture: directory unavailable: %s", dir);
++    }
++}
++static int rk_dump_same(const char *path, const void *data, size_t n) {
++    FILE *f = fopen(path, "rb"); if (!f) return 0;
++    const uint8_t *p = data; uint8_t buf[4096]; int ok = 1;
++    while (n) {
++        size_t len = n < sizeof buf ? n : sizeof buf;
++        if (fread(buf, 1, len, f) != len || memcmp(buf, p, len)) { ok = 0; break; }
++        p += len; n -= len;
++    }
++    if (ok && fgetc(f) != EOF) ok = 0;
++    fclose(f); return ok;
++}
++static int rk_dump_write(const char *path, const void *data, size_t n) {
++    char tmp[1050];
++    if (snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= (int)sizeof tmp) return 0;
++    int fd = mkstemp(tmp); if (fd < 0) return 0;
++    FILE *f = fdopen(fd, "wb");
++    if (!f) { close(fd); unlink(tmp); return 0; }
++    int ok = fwrite(data, 1, n, f) == n && !fflush(f);
++    if (fclose(f)) ok = 0;
++    if (ok && !rename(tmp, path)) return 1;
++    unlink(tmp); return 0;
++}
++void rocknix_nvn_capture(const uint8_t md[8], const NVNshaderData *sd) {
++    pthread_once(&rk_dump_once, rk_dump_init);
++    if (!rk_dump_dir || !sd->control || !sd->data) return;
++    uint64_t key = vka_shlib_key(md); if (!key) return;
++    size_t slot = (key ^ (key >> 32)) & (RK_DUMP_SLOTS - 1);
++    pthread_mutex_lock(&rk_dump_mu);
++    if (rk_seen[slot] == key) goto done;
++    // Do not force the Vulkan library to load before device initialization.
++    pthread_mutex_lock(&g_mu);
++    const vka_shlib *L;
++    int known = g_lib_state > 0 && lib_find(key, &L) != NULL;
++    pthread_mutex_unlock(&g_mu);
++    if (known) { rk_seen[slot] = key; goto done; }
++    uint32_t nctl = 0, ncode = 0;
++    nvn_ctl_lens(sd->control, &nctl, &ncode);
++    // Only Switch 1 NVN profiles are supported by the ROCKNIX experiment.
++    if (nctl < 0x760 || nctl > 0x880 || !ncode || ncode >= (1u << 24)) goto done;
++    uint8_t ctl[0x880], hashctl[0x880], digest[32];
++    memcpy(ctl, sd->control, nctl);
++    memcpy(hashctl, ctl, nctl);
++    if (DM_GAME_SHADER_KEY_SKIP_LEN && DM_GAME_SHADER_KEY_SKIP_OFF + DM_GAME_SHADER_KEY_SKIP_LEN <= nctl)
++        memset(hashctl + DM_GAME_SHADER_KEY_SKIP_OFF, 0, DM_GAME_SHADER_KEY_SKIP_LEN);
++    uint8_t *code = malloc(ncode); if (!code) goto done;
++    memcpy(code, (const void *)(uintptr_t)sd->data, ncode);
++    // Reject bytes changed between the original key and this snapshot.
++    plat_sha256_t hc; plat_sha256_init(&hc);
++    plat_sha256_update(&hc, hashctl, nctl); plat_sha256_update(&hc, code, ncode);
++    plat_sha256_final(digest, &hc);
++    if (memcmp(digest, md, 8)) { free(code); goto done; }
++    char cpath[1024], kpath[1024];
++    if (snprintf(cpath, sizeof cpath, "%s/%016llx.ctl", rk_dump_dir, (unsigned long long)key) >= (int)sizeof cpath ||
++        snprintf(kpath, sizeof kpath, "%s/%016llx.code", rk_dump_dir, (unsigned long long)key) >= (int)sizeof kpath) {
++        free(code); goto done;
++    }
++    if (rk_dump_same(cpath, ctl, nctl) && rk_dump_same(kpath, code, ncode)) {
++        rk_seen[slot] = key;
++    } else if (rk_dump_bytes + nctl + ncode > RK_DUMP_LIMIT) {
++        if (rk_errors++ < 4) VRED("Rocknix NVN capture: per-run 256 MiB limit reached");
++    } else {
++        // The preparation lock prevents a split while a game is running.
++        // Publish complete files via rename; a missing half is retried next run.
++        if (rk_dump_write(cpath, ctl, nctl) && rk_dump_write(kpath, code, ncode)) {
++            rk_dump_bytes += nctl + ncode;
++            rk_seen[slot] = key;
++            VLOG("Rocknix NVN capture: saved %016llx (%u control + %u code bytes)", (unsigned long long)key, nctl, ncode);
++        } else if (rk_errors++ < 8) VRED("Rocknix NVN capture: failed to save %016llx", (unsigned long long)key);
++    }
++    free(code);
++done:
++    pthread_mutex_unlock(&rk_dump_mu);
++}
++#endif
+ // The library played as one number: FNV-1a of its header (chains, game, profile inputs, table sizes, blob size, ABI), which every rebuild or shader update changes. 0 = none
+ uint64_t vka_shader_lib_id(void) {
+     if (!lib_load()) return 0;
+diff --git a/engine/host/hle_audio.c b/engine/host/hle_audio.c
+index 88b4c42..076520a 100644
+--- a/engine/host/hle_audio.c
++++ b/engine/host/hle_audio.c
+@@ -170,19 +170,20 @@ uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_cal
+ // as it was, and DM_AUDIO_FEED=0 / 1 turns the ring off / on for any stream
+ enum { FEED_RING = 8192, FEED_MIN_BURST = 480, FEED_CHUNK = 240, FEED_MAXCH = 8 };
+ struct aa_out { AAudioStream *s; aout *a; int rate, ch; nx_rs rs; int16_t *scratch; uint32_t scratch_frames; _Atomic int lost;
+-                int16_t *ring; uint32_t target; _Atomic uint32_t rh, rt; pthread_t ft; _Atomic int frun; int fon; };   // the ring, in frames of 48 kHz at the device's channels
++                int16_t *ring; _Atomic uint32_t target, rh, rt; pthread_t ft; _Atomic int frun; int fon; };   // the ring, in frames of 48 kHz at the device's channels
+ static void *aa_feeder(void *p) {
+     struct aa_out *o = p; aout *a = o->a; int16_t tmp[FEED_CHUNK * FEED_MAXCH];
+     dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);
+     while (atomic_load_explicit(&o->frun, memory_order_acquire)) {
+         uint32_t rt = atomic_load_explicit(&o->rt, memory_order_relaxed), rh = atomic_load_explicit(&o->rh, memory_order_acquire), fill = rt - rh;
+-        if (fill < o->target) {
+-            uint32_t n = o->target - fill; if (n > FEED_CHUNK) n = FEED_CHUNK;
++        uint32_t target = atomic_load_explicit(&o->target, memory_order_relaxed);
++        if (fill < target) {
++            uint32_t n = target - fill; if (n > FEED_CHUNK) n = FEED_CHUNK;
+             n = (uint32_t)(pull_device_x(a, (uint8_t *)tmp, (uint64_t)n * 2 * o->ch, 0) / (2u * o->ch));   // what the game has queued, no silence
+             if (!n) { usleep(1500); continue; }
+             for (uint32_t i = 0; i < n; i++) memcpy(o->ring + (size_t)((rt + i) & (FEED_RING - 1)) * o->ch, tmp + (size_t)i * o->ch, 2u * o->ch);
+             atomic_store_explicit(&o->rt, rt + n, memory_order_release);
+-            if (fill + n < o->target) { usleep(500); continue; }   // the queue gave less than asked: look again soon
++            if (fill + n < target) { usleep(500); continue; }   // the queue gave less than asked: look again soon
+         }
+         usleep(1500);
+     }
+@@ -191,9 +192,9 @@ static void *aa_feeder(void *p) {
+ static void aa_feed_start(struct aa_out *o) {
+     if (!o->ring || o->fon) return;
+     atomic_store(&o->rh, 0); atomic_store(&o->rt, 0); atomic_store(&o->frun, 1);
+-    if (pthread_create(&o->ft, NULL, aa_feeder, o)) { atomic_store(&o->frun, 0); return; }
++    if (pthread_create(&o->ft, NULL, aa_feeder, o)) { atomic_store(&o->frun, 0); LOG("[RED] audio #%d: feeder thread failed, using direct output", o->a->id); return; }
+     o->fon = 1;
+-    for (int i = 0; i < 30 && atomic_load(&o->rt) < o->target; i++) usleep(1000);   // the ring is full, or the game has nothing queued, when the stream starts
++    for (int i = 0; i < 30 && atomic_load(&o->rt) < atomic_load(&o->target); i++) usleep(1000);   // the ring is full, or the game has nothing queued, when the stream starts
+ }
+ static void aa_feed_stop(struct aa_out *o) {
+     if (!o->fon) return;
+@@ -225,6 +226,14 @@ static aaudio_data_callback_result_t aa_render(AAudioStream *s, void *ctx, void
+             atomic_store_explicit(&a->st_pending, 1, memory_order_release);
+             a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = a->st_count = 0; a->st_u0 = un; a->st_ub0 = ubb;
+         } }
++#ifdef NX_LINUX
++    if (o->fon && frames > 0 && o->rate > 0) {
++        uint64_t need = ((uint64_t)frames * RATE + o->rate - 1) / o->rate + RATE / 200;
++        uint32_t target = need > FEED_RING ? FEED_RING : (uint32_t)need;
++        if (target > atomic_load_explicit(&o->target, memory_order_relaxed))
++            atomic_store_explicit(&o->target, target, memory_order_relaxed);
++    }
++#endif
+     uint64_t fb = 2u * (uint64_t)o->ch;
+     if (o->rate == RATE) aa_take(o, data, (uint64_t)frames);   // from the ring (was pull_device)
+     else {
+@@ -284,9 +293,24 @@ static aaudio_result_t aa_open(struct aa_out *o) {
+     }
+     int32_t burst = AAudioStream_getFramesPerBurst(o->s), want = 4 * burst;
+     {   // the ring (see struct aa_out)
+-        const char *fe = getenv("DM_AUDIO_FEED"); int feed = fe ? atoi(fe) != 0 : !o->a->host_out && burst >= (int32_t)((int64_t)FEED_MIN_BURST * o->rate / RATE);
++        const char *fe = getenv("DM_AUDIO_FEED");
++#ifdef NX_LINUX
++        int feed = fe ? atoi(fe) != 0 : !o->a->host_out;
++#else
++        int feed = fe ? atoi(fe) != 0 : !o->a->host_out && burst >= (int32_t)((int64_t)FEED_MIN_BURST * o->rate / RATE);
++#endif
+         // (not the audio renderer's own output by default: games pace on its consumption, and Metroid Dread's cutscenes stalled behind the ring, 2026-11-14)
+-        if (feed && o->ch <= FEED_MAXCH && (o->ring = malloc((size_t)FEED_RING * 2 * o->ch))) o->target = (uint32_t)((int64_t)burst * RATE / o->rate) + RATE / 200;
++        atomic_store(&o->target, 0);
++        if (feed && o->ch <= FEED_MAXCH && (o->ring = malloc((size_t)FEED_RING * 2 * o->ch))) {
++            uint64_t n = ((uint64_t)burst * RATE + o->rate - 1) / o->rate + RATE / 200;
++            atomic_store(&o->target, n > FEED_RING ? FEED_RING : (uint32_t)n);
++        }
++#ifdef NX_LINUX
++        LOG("audio #%d Linux feeder: %s, target %u frames at 48 kHz (%.2f ms), %s",
++            o->a->id, o->ring ? "on" : "off", atomic_load(&o->target),
++            atomic_load(&o->target) / 48.0,
++            fe ? "DM_AUDIO_FEED override" : o->a->host_out ? "renderer pacing preserved" : "direct AudioOut");
++#endif
+     }
+     if (want < o->rate / 100) want = o->rate / 100;
+     const char *e = getenv("DM_DBG_AU_FRAMES"); if (e && atoi(e) > 0) want = atoi(e);
+diff --git a/engine/host/hle_glslc.c b/engine/host/hle_glslc.c
+index 3612463..1ba9200 100644
+--- a/engine/host/hle_glslc.c
++++ b/engine/host/hle_glslc.c
+@@ -6,21 +6,39 @@
+ // game itself reads after the call (main+0x9c8a04)
+ #include "hle.h"
+ #include <sys/stat.h>
++#include <unistd.h>
++
++static const char *capture_dir;
++static pthread_once_t capture_once = PTHREAD_ONCE_INIT;
++
++static void capture_init(void) {
++    capture_dir = getenv("DM_GLSLC_CAPTURE");
++    if (capture_dir && *capture_dir) {
++        mkdir(capture_dir, 0755);
++        LOG("glslc: run-time compile outputs are saved to %s", capture_dir);
++    } else capture_dir = NULL;
++}
+ 
+ static void capture(const void *obj) {
+-    static const char *dir; static int init;
+-    if (!init) { init = 1; dir = getenv("DM_GLSLC_CAPTURE"); if (dir) { mkdir(dir, 0755); LOG("glslc: run-time compile outputs are saved to %s", dir); } }
+-    if (!dir) return;
++    pthread_once(&capture_once, capture_init);
++    if (!capture_dir) return;
+     const uint8_t *const *res = *(const uint8_t *const *const *)obj;
+     if (!res || !res[0] || !res[1] || !res[0][0xc] || res[0][0xd]) return;
+     const uint8_t *out = res[1]; uint32_t n = *(const uint32_t *)(out + 0x44);
+     if (*(const uint32_t *)out != 0x19866891 || n < 0x48 || n > (64u << 20)) { LOG("[RED] glslc: unknown output header (magic %#x length %#x), not saved", *(const uint32_t *)out, n); return; }
+     uint64_t h = 0xcbf29ce484222325ull; for (uint32_t i = 0; i < n; i++) h = (h ^ out[i]) * 0x100000001b3ull;
+-    char path[1024]; snprintf(path, sizeof path, "%s/%016llx.glslc", dir, (unsigned long long)h);
+-    struct stat st; if (!stat(path, &st)) return;
+-    FILE *f = fopen(path, "wb"); if (!f) { LOG("[RED] glslc: cannot write %s", path); return; }
+-    fwrite(out, 1, n, f); fclose(f);
+-    LOG("glslc: saved a run-time compile output %s (%u bytes)", path, n);
++    char path[1024], tmp[1040];
++    if (snprintf(path, sizeof path, "%s/%016llx.glslc", capture_dir, (unsigned long long)h) >= (int)sizeof path) return;
++    struct stat st; if (!stat(path, &st) && st.st_size == n) return;
++    snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
++    int fd = mkstemp(tmp);
++    if (fd < 0) { LOG("[RED] glslc: cannot write %s", path); return; }
++    FILE *f = fdopen(fd, "wb");
++    if (!f) { close(fd); unlink(tmp); return; }
++    int ok = fwrite(out, 1, n, f) == n && !fflush(f) && !fsync(fd);
++    if (fclose(f)) ok = 0;
++    if (ok && !rename(tmp, path)) LOG("glslc: saved a run-time compile output %s (%u bytes)", path, n);
++    else { unlink(tmp); LOG("[RED] glslc: cannot save %s", path); }
+ }
+ 
+ // The GPU code version the game's own GLSLC writes (glslcGetVersion returns GLSLCversion {apiMajor, apiMinor, gpuCodeVersionMajor, gpuCodeVersionMinor, package, …}, 0x34 bytes, through x8),
+diff --git a/engine/peanuts/reuse/rewrite_reuse.py b/engine/peanuts/reuse/rewrite_reuse.py
+index a1893e4..9cfcbfb 100644
+--- a/engine/peanuts/reuse/rewrite_reuse.py
++++ b/engine/peanuts/reuse/rewrite_reuse.py
+@@ -116,8 +116,11 @@ def patch_files(game_id=None):
+     tools = REPO / 'packer'
+     out = [tools / 'sdk_patches.py']
+     if game_id:
+-        for d in [REPO / 'games'] + [Path(d) for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]:
+-            out += [d / game_id / f for f in ('patches.tsv', 'patches.py') if (d / game_id / f).is_file()]
++        custom = os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1'
++        roots = [] if custom else [REPO / 'games']
++        roots += [Path(d) for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
++        for d in roots:
++            out += [d / game_id / f for f in (('patches.tsv',) if custom else ('patches.tsv', 'patches.py')) if (d / game_id / f).is_file()]
+     seen, uniq = set(), []
+     for p in out:
+         r = os.path.realpath(p)
+@@ -146,7 +149,8 @@ def part(name, src_bytes, g, rewriter_files, rules=None, sdk_parent=None):
+     bid = build_id(src_bytes)
+     if bid is None: return None
+     registered, touching = False, {}
+-    own = [p for p in (Path(g.dir) / 'patches.tsv', Path(g.dir) / 'patches.py') if p.is_file()]
++    names = ('patches.tsv',) if os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1' else ('patches.tsv', 'patches.py')
++    own = [Path(g.dir) / f for f in names if (Path(g.dir) / f).is_file()]
+     for p in patch_files(Path(g.dir).name) + own:
+         try: t = tables(p)
+         except Exception: return None   # a patch file that does not load: patch_nso.py would stop; nothing is kept
+@@ -226,7 +230,7 @@ def _files(name, out, registered=False):
+ def _registered(src_bytes, g):
+     """Whether a patch file (or the game profile's own) registers the module's build (its CUTS): patch_nso.py then writes no <module>.match.tsv"""
+     bid, own = build_id(src_bytes), Path(g.dir) / 'patches.py'
+-    try: return bid is not None and any(bid in tables(p)['CUTS'] for p in patch_files(Path(g.dir).name) + ([own] if own.is_file() else []))
++    try: return bid is not None and any(bid in tables(p)['CUTS'] for p in patch_files(Path(g.dir).name) + ([own] if own.is_file() and os.environ.get('ROCKNIX_CUSTOM_PROFILE') != '1' else []))
+     except Exception: return False
+ 
+ 
+diff --git a/games/0100B8A026F14000/pc_build.tsv b/games/0100B8A026F14000/pc_build.tsv
+new file mode 100644
+index 0000000..a76db21
+--- /dev/null
++++ b/games/0100B8A026F14000/pc_build.tsv
+@@ -0,0 +1 @@
++decode	oodle	FINAL FANTASY RESONANCE (Asian release, Unreal IoStore, Oodle Mermaid)
+diff --git a/linux/host/CMakeLists.txt b/linux/host/CMakeLists.txt
+index e0cf4ff..3d7551e 100644
+--- a/linux/host/CMakeLists.txt
++++ b/linux/host/CMakeLists.txt
+@@ -128,7 +128,7 @@ else()
+ endif()
+ # PEANUTS end
+ # tls_slot.c first: its variable must be the first of the executable's thread-local block (linux/host/tls_slot.c)
+-add_executable(nxhost ${CMAKE_CURRENT_SOURCE_DIR}/tls_slot.c ${CMAKE_CURRENT_SOURCE_DIR}/main_linux.c ${CMAKE_CURRENT_SOURCE_DIR}/front_sdl.c ${HOST_C} ${GFX_C} ${SHIM_C} ${ASM_OUT} ${GAME_H} ${SEED_H})
++add_executable(nxhost ${CMAKE_CURRENT_SOURCE_DIR}/tls_slot.c ${CMAKE_CURRENT_SOURCE_DIR}/main_linux.c ${CMAKE_CURRENT_SOURCE_DIR}/front_sdl.c ${CMAKE_CURRENT_SOURCE_DIR}/rocknix_text_input.c ${HOST_C} ${GFX_C} ${SHIM_C} ${ASM_OUT} ${GAME_H} ${SEED_H})
+ add_dependencies(nxhost nxhost_seed)
+ target_link_libraries(nxhost PRIVATE peanuts_rt)   # PEANUTS(linux): the companion runtime (C++)
+ set_target_properties(nxhost PROPERTIES LINKER_LANGUAGE CXX)   # PEANUTS(linux): link with the C++ driver so libstdc++ comes in (the host is C)
+@@ -147,4 +147,4 @@ file(GLOB VKA_C ${GFX}/vk_android/*.c)
+ set_source_files_properties(${VKA_C} PROPERTIES COMPILE_OPTIONS -O2)
+ # -rdynamic: the host looks some of its own symbols up by name (dlsym); the tables it collects are read through __start_ / __stop_
+ target_link_options(nxhost PRIVATE -rdynamic -Wl,--allow-shlib-undefined)
+-target_link_libraries(nxhost PRIVATE vpx dav1d zstddec SDL3 xcb m dl z pthread)   # libvulkan is opened at run time (vka_dev.c)
++target_link_libraries(nxhost PRIVATE vpx dav1d zstddec SDL3 xcb avcodec avutil swscale swresample m dl z pthread)   # libvulkan is opened at run time (vka_dev.c)
+diff --git a/linux/host/front_sdl.c b/linux/host/front_sdl.c
+index a1bf617..5a02e68 100644
+--- a/linux/host/front_sdl.c
++++ b/linux/host/front_sdl.c
+@@ -15,6 +15,8 @@
+ #include <unistd.h>
+ #include "android/input_android.h"
+ 
++int rocknix_text_input(void *, const char *, const char *, const char *, const char *, int, int, char *, int);
++
+ static ANativeWindow g_anw;
+ static SDL_Window *g_win;
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -105,7 +107,7 @@ static void *front_thread(void *arg) {
+         g_win = SDL_CreateWindow("Banana Native", w, h, fl);
+     }
+     pthread_mutex_lock(&g_mu);
+-    if (g_win) { size_update(); g_anw.surface = g_win; g_anw.kind = 1; g_ready = 1; fprintf(stderr, "[front] SDL %s window %dx%d\n", SDL_GetCurrentVideoDriver(), g_anw.width, g_anw.height); }
++    if (g_win) { size_update(); g_anw.surface = g_win; g_anw.kind = 1; nxhost_text_input_callback(rocknix_text_input, NULL); g_ready = 1; fprintf(stderr, "[front] SDL %s window %dx%d\n", SDL_GetCurrentVideoDriver(), g_anw.width, g_anw.height); }
+     else {   // a game nobody sees and nobody can close is worse than none: the reason is logged with the display environment and the host ends (NX_NO_WINDOW_OK=1 runs on)
+         const char *e[] = {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SDL_VIDEODRIVER", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"};
+         fprintf(stderr, "[RED] [front] no window (%s)\n", SDL_GetError());
+diff --git a/linux/host/main_linux.c b/linux/host/main_linux.c
+index 9590315..6121930 100644
+--- a/linux/host/main_linux.c
++++ b/linux/host/main_linux.c
+@@ -3,7 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdint.h>
+-struct ANativeWindow;
++#include <android/native_window.h>
+ int nxhost_main(int argc, char **argv);
+ int nxhost_vk_selftest(struct ANativeWindow *w, int frames);
+ void *nx_tls_slot_app_addr(void);
+@@ -22,6 +22,26 @@ int nx_linux_entry(int argc, char **argv) {
+         return r;
+     }
+     struct ANativeWindow *w = nx_linux_window(); if (w) nxhost_set_window(w);
++    const char *fill = getenv("ROCKNIX_PEANUTS_FILL");
++    if (fill && !strcmp(fill, "1")) {
++        int width = ANativeWindow_getWidth(w), height = ANativeWindow_getHeight(w);
++        if (width <= 0 || height <= 0) {
++            fprintf(stderr, "[RED] screen fill: window size unavailable\n");
++            return 3;
++        }
++        double ratio = (double)width / height;
++        if (ratio / (16.0 / 9.0) > 0.96 && ratio / (16.0 / 9.0) < 1.04) {
++            unsetenv("DM_VK_PICTURE_ASPECT");
++        } else {
++            if (ratio < 0.8) { width = 4; height = 5; }
++            if (ratio > 3.99) { width = 399; height = 100; }
++            char aspect[32];
++            snprintf(aspect, sizeof aspect, "%d:%d", width, height);
++            if (setenv("DM_VK_PICTURE_ASPECT", aspect, 1)) {
++                perror("screen fill"); return 3;
++            }
++        }
++    }
+     return nxhost_main(argc, argv);
+ }
+ #undef main
+diff --git a/linux/shim/include/media/NdkMediaCodec.h b/linux/shim/include/media/NdkMediaCodec.h
+index 6d6a170..d31e40f 100644
+--- a/linux/shim/include/media/NdkMediaCodec.h
++++ b/linux/shim/include/media/NdkMediaCodec.h
+@@ -1,4 +1,4 @@
+-// The part of AMediaCodec the host uses; linux/shim/shim_media.c implements it (no decoder yet: AMediaCodec_createDecoderByType gives NULL, as for a type the device lacks)
++// The part of AMediaCodec the host uses; linux/shim/shim_media.c implements it.
+ #pragma once
+ #include <sys/types.h>
+ #include <android/native_window.h>
+diff --git a/linux/shim/shim_aaudio.c b/linux/shim/shim_aaudio.c
+index bad7dae..0f45a19 100644
+--- a/linux/shim/shim_aaudio.c
++++ b/linux/shim/shim_aaudio.c
+@@ -3,9 +3,10 @@
+ #include <SDL3/SDL.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+-enum { BURST = 256, CAPACITY = 4096 };
++#include <stdio.h>
++enum { DEFAULT_BURST = 1024, CAPACITY = 4096 };
+ struct AAudioStreamBuilderStruct { int rate, ch; AAudioStream_dataCallback data; AAudioStream_errorCallback err; void *data_ctx, *err_ctx; };
+-struct AAudioStreamStruct { SDL_AudioStream *s; int rate, ch, buffer; _Atomic int state; AAudioStream_dataCallback data; void *data_ctx; int16_t *buf; };
++struct AAudioStreamStruct { SDL_AudioStream *s; int rate, ch, burst, buffer; _Atomic int state; AAudioStream_dataCallback data; void *data_ctx; int16_t *buf; };
+ const char *AAudio_convertResultToText(aaudio_result_t r) {
+     switch (r) { case AAUDIO_OK: return "AAUDIO_OK"; case AAUDIO_ERROR_DISCONNECTED: return "AAUDIO_ERROR_DISCONNECTED"; case AAUDIO_ERROR_NO_SERVICE: return "AAUDIO_ERROR_NO_SERVICE (SDL has no audio device)";
+     case AAUDIO_ERROR_NO_MEMORY: return "AAUDIO_ERROR_NO_MEMORY"; case AAUDIO_ERROR_INVALID_STATE: return "AAUDIO_ERROR_INVALID_STATE"; case AAUDIO_ERROR_TIMEOUT: return "AAUDIO_ERROR_TIMEOUT"; }
+@@ -42,11 +43,26 @@ aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStr
+     if (!atomic_exchange(&inited, 1)) { SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512"); SDL_SetHint(SDL_HINT_AUDIO_DEVICE_STREAM_NAME, "Banana Native"); }
+     if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) return AAUDIO_ERROR_NO_SERVICE;
+     AAudioStream *s = calloc(1, sizeof *s); if (!s) return AAUDIO_ERROR_NO_MEMORY;
+-    s->rate = b->rate ? b->rate : 48000; s->ch = b->ch; s->buffer = 4 * BURST; s->data = b->data; s->data_ctx = b->data_ctx;
++    s->rate = b->rate ? b->rate : 48000; s->ch = b->ch; s->burst = DEFAULT_BURST; s->buffer = CAPACITY; s->data = b->data; s->data_ctx = b->data_ctx;
+     s->buf = malloc((size_t)CAPACITY * 2 * s->ch);
+     SDL_AudioSpec spec = {SDL_AUDIO_S16, s->ch, s->rate};
+     s->s = s->buf ? SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, s) : NULL;   // the device starts paused
+     if (!s->s) { free(s->buf); free(s); return AAUDIO_ERROR_NO_SERVICE; }
++    // SDL reports hardware frames at the hardware rate; callbacks request
++    // source frames at s->rate (PCM16), possibly through SDL's resampler.
++    SDL_AudioSpec device_spec = {0};
++    int device_frames = 0;
++    SDL_AudioDeviceID device = SDL_GetAudioStreamDevice(s->s);
++    bool queried = device && SDL_GetAudioDeviceFormat(device, &device_spec, &device_frames)
++                   && device_frames > 0 && device_spec.freq > 0;
++    if (queried) {
++        int64_t n = ((int64_t)device_frames * s->rate + device_spec.freq - 1) / device_spec.freq;
++        s->burst = n < 1 ? 1 : n > CAPACITY ? CAPACITY : (int)n;
++    }
++    const char *driver = SDL_GetCurrentAudioDriver();
++    fprintf(stderr, "[front] SDL audio: %s, device %d Hz / %d frames, source %d Hz / burst %d frames (%s)\n",
++            driver ? driver : "unknown", device_spec.freq, device_frames, s->rate, s->burst,
++            queried ? "device format" : "conservative fallback");
+     atomic_store(&s->state, AAUDIO_STREAM_STATE_OPEN);
+     *out = s; return AAUDIO_OK;
+ }
+@@ -56,10 +72,10 @@ aaudio_result_t AAudioStream_requestStart(AAudioStream *s) { if (!SDL_ResumeAudi
+ aaudio_result_t AAudioStream_requestStop(AAudioStream *s) { if (!SDL_PauseAudioStreamDevice(s->s)) return AAUDIO_ERROR_DISCONNECTED; SDL_ClearAudioStream(s->s); atomic_store(&s->state, AAUDIO_STREAM_STATE_STOPPED); return AAUDIO_OK; }
+ aaudio_stream_state_t AAudioStream_getState(AAudioStream *s) { return atomic_load(&s->state); }
+ aaudio_result_t AAudioStream_waitForStateChange(AAudioStream *s, aaudio_stream_state_t in, aaudio_stream_state_t *next, int64_t ns) { (void)in; (void)ns; if (next) *next = atomic_load(&s->state); return AAUDIO_OK; }
+-aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream *s, int32_t n) { s->buffer = n < BURST ? BURST : n > CAPACITY ? CAPACITY : n; return s->buffer; }
++aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream *s, int32_t n) { /* Logical AAudio size only; SDL owns the hardware buffer. */ s->buffer = n < s->burst ? s->burst : n > CAPACITY ? CAPACITY : n; return s->buffer; }
+ int32_t AAudioStream_getBufferCapacityInFrames(AAudioStream *s) { (void)s; return CAPACITY; }
+-int32_t AAudioStream_getFramesPerBurst(AAudioStream *s) { (void)s; return BURST; }
++int32_t AAudioStream_getFramesPerBurst(AAudioStream *s) { return s->burst; }
+ int32_t AAudioStream_getSampleRate(AAudioStream *s) { return s->rate; }
+ int32_t AAudioStream_getDeviceId(AAudioStream *s) { (void)s; return 0; }
+ aaudio_sharing_mode_t AAudioStream_getSharingMode(AAudioStream *s) { (void)s; return AAUDIO_SHARING_MODE_SHARED; }
+-aaudio_performance_mode_t AAudioStream_getPerformanceMode(AAudioStream *s) { (void)s; return AAUDIO_PERFORMANCE_MODE_LOW_LATENCY; }
++aaudio_performance_mode_t AAudioStream_getPerformanceMode(AAudioStream *s) { return (int64_t)s->burst * 100 < s->rate ? AAUDIO_PERFORMANCE_MODE_LOW_LATENCY : AAUDIO_PERFORMANCE_MODE_NONE; }
+diff --git a/linux/shim/shim_media.c b/linux/shim/shim_media.c
+index 4010b04..7a337fe 100644
+--- a/linux/shim/shim_media.c
++++ b/linux/shim/shim_media.c
+@@ -1,15 +1,45 @@
+-// AMediaCodec / AMediaFormat: no decoder yet on Linux. AMediaCodec_createDecoderByType gives NULL, as for a type the device has no decoder for, so the host's
+-// own paths run (dav1d and libvpx for AV1 / VP9; H.264 and AAC movies and sounds stay off until this file decodes them)
++// AMediaCodec byte-buffer decoding on Linux, using FFmpeg.
+ #include <media/NdkMediaCodec.h>
++#include <libavcodec/avcodec.h>
++#include <libavutil/channel_layout.h>
++#include <libswresample/swresample.h>
++#include <libswscale/swscale.h>
++#include <limits.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-struct AMediaFormat { struct { char name[40]; int32_t v; } i[32]; int n; };
++struct AMediaFormat {
++    struct { char name[40]; int32_t v; } i[32];
++    int n, failed;
++    uint8_t *csd[3];
++    size_t csd_size[3];
++};
++struct AMediaCodec {
++    const AVCodec *decoder;
++    AVCodecContext *ctx;
++    AVFrame *frame;
++    AVPacket *packet;
++    struct SwsContext *sws;
++    SwrContext *swr;
++    AVChannelLayout layout;
++    int sample_rate, sample_format;
++    uint8_t *input, *output;
++    size_t input_cap, output_cap;
++    AMediaFormat format;
++    AMediaCodecBufferInfo info;
++    bool started, input_taken, packet_pending, eos_pending, eos_sent, eos_reported;
++    bool output_ready, output_taken, format_changed, have_format;
++};
+ #define K(n, s) const char *AMEDIAFORMAT_KEY_##n = s
+ K(CHANNEL_COUNT, "channel-count"); K(COLOR_FORMAT, "color-format"); K(COLOR_RANGE, "color-range"); K(COLOR_STANDARD, "color-standard"); K(DISPLAY_CROP, "crop"); K(HEIGHT, "height");
+ K(IS_ADTS, "is-adts"); K(MAX_INPUT_SIZE, "max-input-size"); K(MIME, "mime"); K(PCM_ENCODING, "pcm-encoding"); K(SAMPLE_RATE, "sample-rate"); K(SLICE_HEIGHT, "slice-height");
+ K(STRIDE, "stride"); K(WIDTH, "width");
+ AMediaFormat *AMediaFormat_new(void) { return calloc(1, sizeof(AMediaFormat)); }
+-media_status_t AMediaFormat_delete(AMediaFormat *f) { free(f); return AMEDIA_OK; }
++media_status_t AMediaFormat_delete(AMediaFormat *f) {
++    if (f) for (int k = 0; k < 3; k++) free(f->csd[k]);
++    free(f);
++    return AMEDIA_OK;
++}
+ const char *AMediaFormat_toString(AMediaFormat *f) { (void)f; return "{}"; }
+ bool AMediaFormat_getInt32(AMediaFormat *f, const char *name, int32_t *out) { for (int k = 0; f && k < f->n; k++) if (!strcmp(f->i[k].name, name)) { *out = f->i[k].v; return true; } return false; }
+ bool AMediaFormat_getRect(AMediaFormat *f, const char *name, int32_t *l, int32_t *t, int32_t *r, int32_t *b) { (void)f; (void)name; (void)l; (void)t; (void)r; (void)b; return false; }
+@@ -19,19 +49,322 @@ void AMediaFormat_setInt32(AMediaFormat *f, const char *name, int32_t v) {
+     if (f->n < 32) { strncpy(f->i[f->n].name, name, sizeof f->i[0].name - 1); f->i[f->n++].v = v; }
+ }
+ void AMediaFormat_setString(AMediaFormat *f, const char *name, const char *value) { (void)f; (void)name; (void)value; }
+-void AMediaFormat_setBuffer(AMediaFormat *f, const char *name, const void *data, size_t size) { (void)f; (void)name; (void)data; (void)size; }
+-AMediaCodec *AMediaCodec_createDecoderByType(const char *mime) { (void)mime; return NULL; }
+-media_status_t AMediaCodec_delete(AMediaCodec *c) { (void)c; return AMEDIA_OK; }
+-media_status_t AMediaCodec_configure(AMediaCodec *c, const AMediaFormat *f, ANativeWindow *s, AMediaCrypto *y, uint32_t flags) { (void)c; (void)f; (void)s; (void)y; (void)flags; return AMEDIA_ERROR_INVALID_OBJECT; }
+-media_status_t AMediaCodec_start(AMediaCodec *c) { (void)c; return AMEDIA_ERROR_INVALID_OBJECT; }
+-media_status_t AMediaCodec_stop(AMediaCodec *c) { (void)c; return AMEDIA_OK; }
+-media_status_t AMediaCodec_flush(AMediaCodec *c) { (void)c; return AMEDIA_OK; }
+-uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *c, size_t idx, size_t *n) { (void)c; (void)idx; if (n) *n = 0; return NULL; }
+-uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *c, size_t idx, size_t *n) { (void)c; (void)idx; if (n) *n = 0; return NULL; }
+-ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *c, int64_t us) { (void)c; (void)us; return AMEDIACODEC_INFO_TRY_AGAIN_LATER; }
+-media_status_t AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t off, size_t size, uint64_t t, uint32_t flags) { (void)c; (void)idx; (void)off; (void)size; (void)t; (void)flags; return AMEDIA_ERROR_INVALID_OBJECT; }
+-ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *info, int64_t us) { (void)c; (void)info; (void)us; return AMEDIACODEC_INFO_TRY_AGAIN_LATER; }
+-AMediaFormat *AMediaCodec_getOutputFormat(AMediaCodec *c) { (void)c; return NULL; }
+-media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *c, size_t idx, bool render) { (void)c; (void)idx; (void)render; return AMEDIA_ERROR_INVALID_OBJECT; }
+-media_status_t AMediaCodec_getName(AMediaCodec *c, char **name) { (void)c; if (name) *name = NULL; return AMEDIA_ERROR_INVALID_OBJECT; }
+-void AMediaCodec_releaseName(AMediaCodec *c, char *name) { (void)c; (void)name; }
++void AMediaFormat_setBuffer(AMediaFormat *f, const char *name, const void *data, size_t size) {
++    if (!f || strlen(name) != 5 || strncmp(name, "csd-", 4) || name[4] < '0' || name[4] > '2') return;
++    int k = name[4] - '0';
++    uint8_t *p = size ? malloc(size) : NULL;
++    if (size && (!p || !data)) { free(p); f->failed = 1; return; }
++    if (size) memcpy(p, data, size);
++    free(f->csd[k]);
++    f->csd[k] = p;
++    f->csd_size[k] = size;
++}
++
++static void codec_error(AMediaCodec *c, const char *where, int err) {
++    char msg[AV_ERROR_MAX_STRING_SIZE];
++    av_strerror(err, msg, sizeof msg);
++    fprintf(stderr, "[media] FFmpeg %s %s: %s\n", c->decoder->name, where, msg);
++}
++
++AMediaCodec *AMediaCodec_createDecoderByType(const char *mime) {
++    if (!mime) return NULL;
++    enum AVCodecID id = AV_CODEC_ID_NONE;
++    if (!strcmp(mime, "video/avc")) id = AV_CODEC_ID_H264;
++    else if (!strcmp(mime, "video/hevc")) id = AV_CODEC_ID_HEVC;
++    else if (!strcmp(mime, "audio/mp4a-latm")) id = AV_CODEC_ID_AAC;
++    // AV1 and VP9 retain the host's existing software decoder paths.
++    if (id == AV_CODEC_ID_NONE) return NULL;
++    const AVCodec *decoder = avcodec_find_decoder(id);
++    if (!decoder) return NULL;
++    AMediaCodec *c = calloc(1, sizeof *c);
++    if (c) c->decoder = decoder;
++    return c;
++}
++
++media_status_t AMediaCodec_delete(AMediaCodec *c) {
++    if (!c) return AMEDIA_OK;
++    avcodec_free_context(&c->ctx);
++    av_frame_free(&c->frame);
++    av_packet_free(&c->packet);
++    sws_freeContext(c->sws);
++    swr_free(&c->swr);
++    av_channel_layout_uninit(&c->layout);
++    free(c->input);
++    av_free(c->output);
++    free(c);
++    return AMEDIA_OK;
++}
++
++media_status_t AMediaCodec_configure(AMediaCodec *c, const AMediaFormat *f, ANativeWindow *s, AMediaCrypto *y, uint32_t flags) {
++    if (!c || !f || f->failed || c->ctx || s || y || flags) return AMEDIA_ERROR_INVALID_PARAMETER;
++    c->ctx = avcodec_alloc_context3(c->decoder);
++    c->frame = av_frame_alloc();
++    c->packet = av_packet_alloc();
++    if (!c->ctx || !c->frame || !c->packet) return AMEDIA_ERROR_UNKNOWN;
++    AVCodecContext *ctx = c->ctx;
++    int32_t v = 0;
++    AMediaFormat_getInt32((AMediaFormat *)f, AMEDIAFORMAT_KEY_WIDTH, &ctx->width);
++    AMediaFormat_getInt32((AMediaFormat *)f, AMEDIAFORMAT_KEY_HEIGHT, &ctx->height);
++    AMediaFormat_getInt32((AMediaFormat *)f, AMEDIAFORMAT_KEY_SAMPLE_RATE, &ctx->sample_rate);
++    if (AMediaFormat_getInt32((AMediaFormat *)f, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &v) && v > 0 && v <= 32)
++        av_channel_layout_default(&ctx->ch_layout, v);
++    ctx->pkt_timebase = (AVRational){1, 1000000};
++    ctx->thread_count = ctx->codec_type == AVMEDIA_TYPE_VIDEO ? 2 : 1;
++    ctx->thread_type = FF_THREAD_SLICE;
++    if (AMediaFormat_getInt32((AMediaFormat *)f, "low-latency", &v) && v) ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
++    size_t extra = 0;
++    for (int k = 0; k < 3; k++) {
++        if (f->csd_size[k] > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE - extra) return AMEDIA_ERROR_INVALID_PARAMETER;
++        extra += f->csd_size[k];
++    }
++    if (extra) {
++        ctx->extradata = av_mallocz(extra + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!ctx->extradata) return AMEDIA_ERROR_UNKNOWN;
++        ctx->extradata_size = (int)extra;
++        size_t off = 0;
++        for (int k = 0; k < 3; k++) {
++            if (f->csd_size[k]) memcpy(ctx->extradata + off, f->csd[k], f->csd_size[k]);
++            off += f->csd_size[k];
++        }
++    }
++    c->input_cap = 1 << 20;
++    if (AMediaFormat_getInt32((AMediaFormat *)f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, &v) && v > 0)
++        c->input_cap = v;
++    if (c->input_cap > (64u << 20)) return AMEDIA_ERROR_INVALID_PARAMETER;
++    c->input = malloc(c->input_cap);
++    if (!c->input) return AMEDIA_ERROR_UNKNOWN;
++    int err = avcodec_open2(ctx, c->decoder, NULL);
++    if (err < 0) { codec_error(c, "open", err); return AMEDIA_ERROR_UNSUPPORTED; }
++    return AMEDIA_OK;
++}
++
++media_status_t AMediaCodec_start(AMediaCodec *c) {
++    if (!c || !c->ctx || !avcodec_is_open(c->ctx)) return AMEDIA_ERROR_INVALID_OBJECT;
++    c->started = true;
++    return AMEDIA_OK;
++}
++
++media_status_t AMediaCodec_flush(AMediaCodec *c) {
++    if (!c || !c->ctx || !avcodec_is_open(c->ctx)) return AMEDIA_ERROR_INVALID_OBJECT;
++    avcodec_flush_buffers(c->ctx);
++    av_packet_unref(c->packet);
++    av_frame_unref(c->frame);
++    swr_free(&c->swr);
++    c->input_taken = c->packet_pending = c->eos_pending = c->eos_sent = c->eos_reported = false;
++    c->output_ready = c->output_taken = c->format_changed = c->have_format = false;
++    return AMEDIA_OK;
++}
++
++media_status_t AMediaCodec_stop(AMediaCodec *c) {
++    if (!c) return AMEDIA_ERROR_INVALID_OBJECT;
++    if (c->ctx && avcodec_is_open(c->ctx)) AMediaCodec_flush(c);
++    c->started = false;
++    return AMEDIA_OK;
++}
++
++uint8_t *AMediaCodec_getInputBuffer(AMediaCodec *c, size_t idx, size_t *n) {
++    bool ok = c && c->input_taken && idx == 0;
++    if (n) *n = ok ? c->input_cap : 0;
++    return ok ? c->input : NULL;
++}
++
++ssize_t AMediaCodec_dequeueInputBuffer(AMediaCodec *c, int64_t us) {
++    (void)us;
++    if (!c || !c->started || c->input_taken || c->packet_pending || c->eos_pending || c->eos_sent)
++        return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
++    c->input_taken = true;
++    return 0;
++}
++
++static int send_pending(AMediaCodec *c) {
++    int err;
++    if (c->packet_pending) {
++        err = avcodec_send_packet(c->ctx, c->packet);
++        if (err == AVERROR(EAGAIN)) return err;
++        c->packet_pending = false;
++        av_packet_unref(c->packet);
++        if (err < 0) { codec_error(c, "send", err); return err; }
++    }
++    if (c->eos_pending) {
++        err = avcodec_send_packet(c->ctx, NULL);
++        if (err == AVERROR(EAGAIN)) return err;
++        c->eos_pending = false;
++        c->eos_sent = true;
++        if (err < 0 && err != AVERROR_EOF) { codec_error(c, "drain", err); return err; }
++    }
++    return 0;
++}
++
++media_status_t AMediaCodec_queueInputBuffer(AMediaCodec *c, size_t idx, off_t off, size_t size, uint64_t t, uint32_t flags) {
++    if (!c || !c->started || !c->input_taken || idx) return AMEDIA_ERROR_INVALID_OBJECT;
++    c->input_taken = false;
++    if (off < 0 || (size_t)off > c->input_cap || size > c->input_cap - (size_t)off ||
++        (flags & AMEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME)) return AMEDIA_ERROR_INVALID_PARAMETER;
++    if (size) {
++        if (av_new_packet(c->packet, (int)size) < 0) return AMEDIA_ERROR_UNKNOWN;
++        memcpy(c->packet->data, c->input + off, size);
++        c->packet->pts = (int64_t)t;
++        c->packet->dts = AV_NOPTS_VALUE;
++        c->packet_pending = true;
++    }
++    c->eos_pending = (flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
++    int err = send_pending(c);
++    return err >= 0 || err == AVERROR(EAGAIN) ? AMEDIA_OK : AMEDIA_ERROR_MALFORMED;
++}
++
++static int output_alloc(AMediaCodec *c, size_t size) {
++    if (size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return AVERROR(EINVAL);
++    if (size > c->output_cap || !c->output) {
++        uint8_t *p = av_realloc(c->output, size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!p) return AVERROR(ENOMEM);
++        c->output = p;
++        c->output_cap = size;
++    }
++    return 0;
++}
++
++static int output_video(AMediaCodec *c, AVFrame *f, AMediaFormat *fmt) {
++    int w = f->width, h = f->height;
++    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return AVERROR(EINVAL);
++    int stride = (w + 63) & ~63, slice = (h + 1) & ~1;
++    size_t ysize = (size_t)stride * slice, size = ysize + ysize / 2;
++    int err = output_alloc(c, size);
++    if (err < 0) return err;
++    memset(c->output, 16, ysize);
++    memset(c->output + ysize, 128, size - ysize);
++    uint8_t *dst[] = {c->output, c->output + ysize, NULL, NULL};
++    int lines[] = {stride, stride, 0, 0};
++    bool bt709 = f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && h >= 720);
++    bool full = f->color_range == AVCOL_RANGE_JPEG;
++    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12) {
++        if (f->format == AV_PIX_FMT_YUVJ420P) full = true;
++        for (int y = 0; y < h; y++) memcpy(dst[0] + (size_t)y * stride, f->data[0] + (ptrdiff_t)y * f->linesize[0], w);
++        for (int y = 0; y < (h + 1) / 2; y++) {
++            uint8_t *d = dst[1] + (size_t)y * stride;
++            const uint8_t *u = f->data[1] + (ptrdiff_t)y * f->linesize[1];
++            if (f->format == AV_PIX_FMT_NV12) memcpy(d, u, (w + 1) & ~1);
++            else {
++                const uint8_t *v = f->data[2] + (ptrdiff_t)y * f->linesize[2];
++                for (int x = 0; x < (w + 1) / 2; x++) { d[2*x] = u[x]; d[2*x+1] = v[x]; }
++            }
++        }
++    } else {
++        c->sws = sws_getCachedContext(c->sws, w, h, f->format, w, h, AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
++        if (!c->sws) return AVERROR(EINVAL);
++        const int *matrix = sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
++        sws_setColorspaceDetails(c->sws, matrix, full, matrix, full, 0, 1 << 16, 1 << 16);
++        err = sws_scale(c->sws, (const uint8_t *const *)f->data, f->linesize, 0, h, dst, lines);
++        if (err != h) return err < 0 ? err : AVERROR(EINVAL);
++    }
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, w);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, h);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_STRIDE, stride);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_SLICE_HEIGHT, slice);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_STANDARD, bt709 ? 1 : 2);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_RANGE, full ? 1 : 2);
++    return (int)size;
++}
++
++static int output_audio(AMediaCodec *c, AVFrame *f, AMediaFormat *fmt) {
++    int ch = f->ch_layout.nb_channels, rate = f->sample_rate;
++    if (ch <= 0 || ch > 32 || rate <= 0 || f->nb_samples < 0) return AVERROR(EINVAL);
++    if (!c->swr || c->sample_rate != rate || c->sample_format != f->format ||
++        av_channel_layout_compare(&c->layout, &f->ch_layout)) {
++        swr_free(&c->swr);
++        av_channel_layout_uninit(&c->layout);
++        int err = av_channel_layout_copy(&c->layout, &f->ch_layout);
++        if (err < 0) return err;
++        err = swr_alloc_set_opts2(&c->swr, &c->layout, AV_SAMPLE_FMT_S16, rate, &f->ch_layout, f->format, rate, 0, NULL);
++        if (err < 0 || (err = swr_init(c->swr)) < 0) { swr_free(&c->swr); return err; }
++        c->sample_rate = rate;
++        c->sample_format = f->format;
++    }
++    int count = swr_get_out_samples(c->swr, f->nb_samples);
++    if (count < 0) return count;
++    int err = output_alloc(c, (size_t)count * ch * 2);
++    if (err < 0) return err;
++    uint8_t *dst[] = {c->output};
++    int got = swr_convert(c->swr, dst, count, (const uint8_t **)f->extended_data, f->nb_samples);
++    if (got < 0) return got;
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_CHANNEL_COUNT, ch);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_SAMPLE_RATE, rate);
++    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_PCM_ENCODING, 2);
++    return got * ch * 2;
++}
++
++static int receive_output(AMediaCodec *c) {
++    int err = avcodec_receive_frame(c->ctx, c->frame);
++    if (err == AVERROR(EAGAIN) && (c->packet_pending || c->eos_pending)) {
++        err = send_pending(c);
++        if (err < 0 && err != AVERROR(EAGAIN)) return err;
++        err = avcodec_receive_frame(c->ctx, c->frame);
++    }
++    if (err == AVERROR_EOF && !c->eos_reported) {
++        c->info = (AMediaCodecBufferInfo){.flags = AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM};
++        c->output_ready = c->eos_reported = true;
++        return 0;
++    }
++    if (err < 0) return err;
++    AMediaFormat fmt = {0};
++    AVFrame *f = c->frame;
++    int size = c->ctx->codec_type == AVMEDIA_TYPE_VIDEO ? output_video(c, f, &fmt) : output_audio(c, f, &fmt);
++    int64_t pts = f->best_effort_timestamp;
++    if (pts == AV_NOPTS_VALUE) pts = f->pts;
++    av_frame_unref(f);
++    if (size < 0) return size;
++    if (!c->have_format || memcmp(&fmt, &c->format, sizeof fmt)) {
++        c->format = fmt;
++        c->have_format = c->format_changed = true;
++    }
++    c->info = (AMediaCodecBufferInfo){.size = size, .presentationTimeUs = pts == AV_NOPTS_VALUE ? 0 : pts};
++    c->output_ready = true;
++    return 0;
++}
++
++ssize_t AMediaCodec_dequeueOutputBuffer(AMediaCodec *c, AMediaCodecBufferInfo *info, int64_t us) {
++    (void)us;
++    if (!c || !c->started || !info || c->output_taken) return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
++    if (!c->output_ready) {
++        int err = receive_output(c);
++        if (err < 0) {
++            if (err != AVERROR(EAGAIN) && err != AVERROR_EOF) codec_error(c, "receive", err);
++            return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
++        }
++    }
++    if (c->format_changed) { c->format_changed = false; return AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED; }
++    *info = c->info;
++    c->output_ready = false;
++    c->output_taken = true;
++    return 0;
++}
++
++uint8_t *AMediaCodec_getOutputBuffer(AMediaCodec *c, size_t idx, size_t *n) {
++    bool ok = c && c->output_taken && idx == 0;
++    if (n) *n = ok ? c->info.size : 0;
++    return ok ? c->output : NULL;
++}
++
++AMediaFormat *AMediaCodec_getOutputFormat(AMediaCodec *c) {
++    if (!c || !c->have_format) return NULL;
++    AMediaFormat *f = AMediaFormat_new();
++    if (f) *f = c->format;
++    return f;
++}
++
++media_status_t AMediaCodec_releaseOutputBuffer(AMediaCodec *c, size_t idx, bool render) {
++    (void)render;
++    if (!c || !c->output_taken || idx) return AMEDIA_ERROR_INVALID_OBJECT;
++    c->output_taken = false;
++    return AMEDIA_OK;
++}
++
++media_status_t AMediaCodec_getName(AMediaCodec *c, char **name) {
++    if (!c || !name) return AMEDIA_ERROR_INVALID_OBJECT;
++    size_t n = strlen(c->decoder->name) + sizeof "ffmpeg.";
++    *name = malloc(n);
++    if (!*name) return AMEDIA_ERROR_UNKNOWN;
++    snprintf(*name, n, "ffmpeg.%s", c->decoder->name);
++    return AMEDIA_OK;
++}
++void AMediaCodec_releaseName(AMediaCodec *c, char *name) { (void)c; free(name); }
+diff --git a/packer/patch_nso.py b/packer/patch_nso.py
+index 754163d..16a1d18 100644
+--- a/packer/patch_nso.py
++++ b/packer/patch_nso.py
+@@ -137,10 +137,12 @@ PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sdk_pat
+ # The selected profile: DM_GAME's folder name (pack_android.py, build_ipa_from_nsp.py and regress.py set it to the title ID). Without DM_GAME no game is selected and only
+ # sdk_patches.py is loaded (every caller that rewrites a game sets it; the rewriter's unit tests on made-up modules do not)
+ PATCH_GAME = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
+-PATCH_FILES += [p for f in ('patches.tsv', 'patches.py') for p in [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games', PATCH_GAME, f)] if PATCH_GAME and os.path.isfile(p)]
++CUSTOM_PROFILE = os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1'
++if not CUSTOM_PROFILE:
++    PATCH_FILES += [p for f in ('patches.tsv', 'patches.py') for p in [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games', PATCH_GAME, f)] if PATCH_GAME and os.path.isfile(p)]
+ # Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional or derived profile of a game) may have
+ # a patches.tsv and patches.py of the selected profile too; they are loaded after the repository's, under the same rule (a build ID claimed twice stops the rewrite)
+-PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and PATCH_GAME for f in ('patches.tsv', 'patches.py') for p in [os.path.join(d, PATCH_GAME, f)] if os.path.isfile(p)]
++PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and PATCH_GAME for f in (('patches.tsv',) if CUSTOM_PROFILE else ('patches.tsv', 'patches.py')) for p in [os.path.join(d, PATCH_GAME, f)] if os.path.isfile(p)]
+ patch_paths = {}
+ for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
+ PATCH_FILES = list(patch_paths.values())
+@@ -159,7 +161,8 @@ def load_patches():
+                 continue
+             if kind == 'MATCH_CUTS':
+                 profile = os.path.basename(os.path.dirname(path))
+-                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
++                roots = ([] if CUSTOM_PROFILE else [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')])
++                roots += [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
+                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
+                 if getattr(m, kind, {}):   # repository rules win for derived profiles; otherwise use the first external root
+diff --git a/packer/tests/test_nup.py b/packer/tests/test_nup.py
+index 7370314..22dcc96 100644
+--- a/packer/tests/test_nup.py
++++ b/packer/tests/test_nup.py
+@@ -310,6 +310,21 @@ class Damaged(Fixture):
+ 
+ 
+ class Tools(Fixture):
++    def test_pack_work_follows_output(self):
++        try: import capstone, lz4.block
++        except ImportError: self.skipTest('no capstone / lz4')
++        import pack_android
++        out = self.root / 'elsewhere' / f'{TID:016X}-work' / 'android-pack'
++        argv = ['pack_android.py', str(self.nup), '--out', str(out), '--no-shaders', '--in-process']
++        seen = []
++        def capture(exe, romfs, work, in_process):
++            seen.append(work)
++            raise RuntimeError('captured')
++        with mock.patch.object(sys, 'argv', argv), mock.patch.object(pack_android, 'collect_nros', capture), \
++             mock.patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(RuntimeError, 'captured'):
++            pack_android.main()
++        self.assertEqual(seen, [out.parent])
++
+     def test_pack_dump_scan(self):
+         app, vers, dlc = pack_dump.scan(self.nup)
+         self.assertEqual((app, {v: str(p) for v, p in vers.items()}, {t: str(p) for t, p in dlc.items()}),
+diff --git a/packer/tests/test_pack_android_mods.py b/packer/tests/test_pack_android_mods.py
+index c7580ad..9f34047 100644
+--- a/packer/tests/test_pack_android_mods.py
++++ b/packer/tests/test_pack_android_mods.py
+@@ -72,6 +72,22 @@ class MergeModModules(unittest.TestCase):
+         self.assertEqual(mods, ['main', 'subsdk0', 'subsdk9', 'sdk'])   # where the console loads it (packer/xmod.py insert)
+ 
+ 
++class BakedModModules(unittest.TestCase):
++    def test_profile_modules_are_used_for_cross_module_scanning(self):
++        class Profile:
++            def words(self, key, default): return ['main', 'subsdk1'] if key == 'baked_mod_modules' else default.split()
++
++        self.assertEqual(pa.baked_mod_modules(Profile(), ['main', 'subsdk0', 'subsdk1', 'sdk']), {'main', 'subsdk1'})
++        with self.assertRaises(pa.Error):
++            pa.baked_mod_modules(Profile(), ['main', 'subsdk0', 'sdk'])
++
++    def test_profile_without_baked_modules_is_unchanged(self):
++        class Profile:
++            def words(self, key, default): return default.split()
++
++        self.assertEqual(pa.baked_mod_modules(Profile(), ['main', 'sdk']), set())
++
++
+ class ApplyModPatches(unittest.TestCase):
+     def test_no_matching_patch_returns_the_source_unchanged(self):
+         with tempfile.TemporaryDirectory() as d:
+diff --git a/packer/tests/test_patches.py b/packer/tests/test_patches.py
+index d701ae2..d18f3f9 100644
+--- a/packer/tests/test_patches.py
++++ b/packer/tests/test_patches.py
+@@ -224,6 +224,37 @@ class ExternalRegistry(unittest.TestCase):
+         (d / 'patches.tsv').write_text('format\t1\n' + ''.join(r + '\n' for r in rows))
+         return d / 'patches.tsv'
+ 
++    def test_custom_profile_excludes_builtin_and_python(self):
++        bid = '5e' * 16
++        self.patch_file(self.tools.parent / 'games', "raise AssertionError('built-in patch loaded')\n")
++        self.patch_file(self.external, "raise AssertionError('custom Python loaded')\n")
++        self.table_file(self.external, [f'cut\t{bid}\t0x10\t1f2003d5\t00000000\tcustom'])
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'):
++            tables, _ = self.registry()
++        self.assertEqual(tables['CUTS'][bid], [(0x10, '1f2003d5', '00000000', 'custom')])
++
++    def test_custom_profile_match_rules_override_builtin(self):
++        self.table_file(self.tools.parent / 'games', [])
++        self.table_file(self.external, ['match\tmain\tr\t8\t' + 'ab' * 32, 'match_cut\t0x0\t1f2003d5\t00000000\twhy'])
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'):
++            self.assertIn(self.gid, self.registry()[0]['MATCH_CUTS'])
++
++    def test_custom_variant_and_reuse_never_load_python(self):
++        self.table_file(self.external, [])
++        self.patch_file(self.external, "raise AssertionError('custom Python loaded')\n")
++        g = game.Game(self.external / self.gid)
++        modules = []
++        for name, path in (('pack_android', 'scripts/pack_android.py'), ('rewrite_reuse', 'engine/peanuts/reuse/rewrite_reuse.py')):
++            spec = importlib.util.spec_from_file_location(name, REPO / path)
++            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
++            modules.append(module)
++        pack, reuse = modules
++        src = b'NSO0' + bytes(0x3c) + bytes.fromhex('5e' * 16)
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'), mock.patch.object(reuse, 'patch_files', return_value=[]):
++            self.assertEqual(pack.variant_cut_builds(g), set())
++            self.assertIsNotNone(reuse.part('main', src, g, []))
++            self.assertFalse(reuse._registered(src, g))
++
+     def test_table_file_beside_the_code(self):
+         # the data rows and the code of one profile are merged into the same tables (a build may be in both files, for different tables)
+         bid = '5e' * 16
+diff --git a/packer/tests/test_unity_stream.py b/packer/tests/test_unity_stream.py
+index 1a9a5c8..de8b43c 100644
+--- a/packer/tests/test_unity_stream.py
++++ b/packer/tests/test_unity_stream.py
+@@ -120,6 +120,18 @@ class UnityStreamTests(unittest.TestCase):
+     def test_skips_non_serialized_blocks_lz4(self):
+         self._check_skips_non_serialized(comp=2)
+ 
++    def test_trailing_data_is_not_block_info(self):
++        payload = serialized_blob()
++        for comp in ((0, 2) if lz4_block is not None else (0,)):
++            with self.subTest(comp=comp):
++                bundle = build_bundle([('level0', payload)], comp=comp, trailing_info=True)
++                self.assertEqual(unityfs.bundle_files(bundle + b'extra data'), [('level0', payload)])
++
++    def test_truncated_bundle_is_refused(self):
++        bundle = build_bundle([('level0', serialized_blob())], trailing_info=True)
++        with self.assertRaisesRegex(ValueError, 'bundle size'):
++            unityfs.bundle_files(bundle[:-1])
++
+     def test_header_crossing_block_boundary_and_fmt7_padding(self):
+         pad = b'x' * 112   # puts ser1 header at offset 112..160 across the 128-byte block boundary
+         ser1 = serialized_blob(0x100, ver=21)
+diff --git a/packer/unityfs.py b/packer/unityfs.py
+index c3d9c6a..086ef5e 100644
+--- a/packer/unityfs.py
++++ b/packer/unityfs.py
+@@ -64,8 +64,10 @@ def _parse_bundle_header(f):
+         hdr += more
+     size, csz, usz, flags = struct.unpack_from('>qIII', hdr, p); p += 20
+     if fmt >= 7: p = (p + 15) & ~15
++    if size < p or size > fsize or csz > size - p:
++        raise ValueError('UnityFS: bundle size or block information out of bounds')
+     if flags & 0x80:
+-        f.seek(fsize - csz)
++        f.seek(size - csz)
+         info_raw = _read_exact(f, csz)
+     else:
+         f.seek(p)
+diff --git a/scripts/pack_android.py b/scripts/pack_android.py
+index 6f05eb8..e7a1a1b 100755
+--- a/scripts/pack_android.py
++++ b/scripts/pack_android.py
+@@ -583,6 +583,13 @@ def merge_mod_modules(mods, srcs, modules_override, mod_exefs):
+     return out_mods, out_srcs
+ 
+ 
++def baked_mod_modules(g, mods):
++    baked = set(g.words('baked_mod_modules', ''))
++    if unknown := sorted(baked - set(mods)):
++        raise Error(f'baked mod modules not in the module list: {", ".join(unknown)}')
++    return baked
++
++
+ def apply_mod_patches(name, src, patch_dirs, out, changed=None):
+     """src (a module's NSO path, stock or --mod-exefs-overridden) with name's exefs_patches applied (packer/patch_ips.py's own IPS/IPS32 layer),
+     before the rewrite reads it - patch_nso.py's CUTS assert the module's original bytes and would otherwise abort on a mod's own edits. patch_dirs:
+@@ -1210,6 +1217,22 @@ def indexed_aoc(dlc, app):
+     return [(pack_dump.dlc_index(tid, app), p) for tid, p in sorted(dlc.items())]
+ 
+ 
++def capture_only_glslc(g, ed):
++    if os.environ.get('ROCKNIX_PROVISIONAL_PROFILE') != str(g.dir) or g.table('shader_map.tsv').is_file():
++        return False
++    import profile_guess as pg
++    img = pg.nso(ed / 'main')[0]
++    imports = {s for s, defined, _ in pg.nso_syms.dynsyms(img) if not defined}
++    if not {'nvnBootstrapLoader', 'glslcCompile'} <= imports or not pg.glsl_sources(img):
++        return False
++    for m in g.words('modules'):
++        if m == 'main' or not (ed / m).is_file():
++            continue
++        if any(s == 'glslcCompile' and defined for s, defined, _ in pg.nso_syms.dynsyms(pg.nso(ed / m)[0])):
++            return True
++    return False
++
++
+ def split_shaders(a, g, vdir, pkg, parts=None, aoc=(), nros=None):   # parts: the version's (romfs, exefs) when they are not vdir's own (pack_dump.version_part); aoc: add-ons to split too, (index, RomFS root) pairs (indexed_aoc); nros: collected_nros
+     """The Switch shader package from the dump, as the phone's split step makes it (the version's romfs and main, app PackService "split"): shader_split.py into
+     <pkg> (written beside it, then renamed, so a stopped split leaves no half package). Its tables go beside the package. The library is the profile's (its shader_map.tsv
+@@ -1219,7 +1242,8 @@ def split_shaders(a, g, vdir, pkg, parts=None, aoc=(), nros=None):   # parts: th
+     py = shader_python(a.shader_python, split=True)
+     tmp = pkg.with_name(pkg.name + '.tmp'); shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+     print(f'shaders: splitting the shaders out of {rd} into {pkg} with {py} (a few minutes)', flush=True)
+-    env = child_env(DM_GAME=g.id, DM_SPLIT_TARGETED='1', **({'DM_NRO_DIR': str(nros)} if nros else {}))   # as the phone: only the files the profile's map names, when the build is the profile's and the tables come out the same
++    refresh = os.environ.get('ROCKNIX_PROVISIONAL_PROFILE') == str(g.dir) and os.environ.get('ROCKNIX_PROVISIONAL_REFRESH') == '1'
++    env = child_env(DM_GAME=g.id, DM_SPLIT_TARGETED='0' if refresh else '1', **({'DM_NRO_DIR': str(nros)} if nros else {}))
+     env.update(peanuts_env('split'))   # as the phone's split (PackService): the direct scan
+     # DM_OODLE_OOZ (the PC builder's worker from the open-source ooz decoder, third_party/ooz) decodes in place of the game's own decoder, so its
+     # split counts only against a profile's map (ooz_split_checked below); a game without one is not split with it at all
+@@ -1231,7 +1255,11 @@ def split_shaders(a, g, vdir, pkg, parts=None, aoc=(), nros=None):   # parts: th
+     r = subprocess.run([py, str(SPLIT), str(rd), str(ed / 'main'), str(tmp / 'pkg'),
+                         *[str(tmp / f) for f in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')], *([AOC_SEP.join(f'{i}={p}' for i, p in aoc)] if aoc else [])], env=env)
+     if r.returncode: raise Error(f'shader_split.py exit code {r.returncode}')
+-    if not map_keys(tmp / 'shader_map.tsv') and not no_nvn_shaders(g): raise Error(empty_split(g, rd, tmp))   # no shader read is a failure, not an empty library
++    if not map_keys(tmp / 'shader_map.tsv') and not no_nvn_shaders(g):
++        if capture_only_glslc(g, ed):
++            print('Experimental: no static shaders; building a capture-only GLSLC pack (no rendered gameplay yet)', flush=True)
++            return False
++        raise Error(empty_split(g, rd, tmp))
+     ver = getattr(a, 'pack_ver', None)   # the dump's version (main), for the shaders only another listed version has (may_lack)
+     if ooz: ooz_split_checked(ooz, g, tmp, ver)   # the ooz decoder's output is taken only when the split's keys are the profile's
+     want: set[str] = set(); have: set[str] = set()   # no profile table means no absent keys.
+@@ -1273,12 +1301,28 @@ def pack_shaders(a, g, work, out, vdir, parts=None, aoc=()):
+     dst = out / 'shaders' / name
+     stage('checking the saved shaders')  # build text in the player's words (0.1.8)
+     pkg = (a.shader_pkg or work / 'android-shaders' / 'pkg').resolve()
+-    current = library_current(lib, g)
++    provisional = os.environ.get('ROCKNIX_PROVISIONAL_PROFILE') == str(g.dir)
++    refresh = provisional and os.environ.get('ROCKNIX_PROVISIONAL_REFRESH') == '1'
++    current = not refresh and library_current(lib, g)
+     if current and not package_current(lib, pkg):   # the profile's inputs are the same, the package is not (#670)
+         print(f'shaders: {lib} was built from another shader package than {pkg}: building it again', flush=True); current = False
+     if not current:
+         if a.in_process: raise Error(f'no current shader library {lib}: --in-process does not build one yet (vk_android_build.py starts the translator and spirv-val as programs); --no-shaders packs without')
+-        if not pkg.is_dir(): split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work))   # also into a --shader-pkg folder that is not there yet
++        if refresh or not pkg.is_dir():
++            if split_shaders(a, g, vdir, pkg, parts, aoc, collected_nros(work)) is False:
++                return None
++        if provisional and (refresh or not g.table('shader_map.tsv').is_file()):
++            for table in ('shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'shader_map.tsv.conflicts.tsv', 'shader_map.tsv'):
++                src = pkg.with_name(table)
++                if not src.is_file():
++                    if table == 'shader_map.tsv.conflicts.tsv':
++                        g.table(table).unlink(missing_ok=True)
++                        continue
++                    raise Error(f'experimental shader split did not produce {table}')
++                profile_table = g.table(table)
++                tmp = profile_table.with_suffix(profile_table.suffix + '.partial')
++                shutil.copyfile(src, tmp); os.replace(tmp, profile_table)
++            print(f'Experimental: generated shader tables in {g.dir}', flush=True)
+         py = shader_python(a.shader_python)
+         print(f'shaders: building the Vulkan library {lib} from {pkg} with {py} (J={a.J}; about 10 minutes on DKB)', flush=True)
+         swork = shader_work(a, work); swork.mkdir(parents=True, exist_ok=True)   # beside a --shader-cache folder (shader_work)
+@@ -1356,7 +1400,8 @@ def variant_cut_builds(g):
+     if str(REPO / 'packer') not in sys.path: sys.path.insert(0, str(REPO / 'packer'))
+     import nso_match
+     out = set()
+-    for pp in (g.dir / 'patches.tsv', g.dir / 'patches.py'):
++    names = ('patches.tsv',) if os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1' else ('patches.tsv', 'patches.py')
++    for pp in (g.dir / name for name in names):
+         if pp.is_file(): out |= {(v, b) for v, builds in nso_match.load_patch_file(str(pp)).get('VARIANT_CUTS', {}).items() for b in builds}
+     return out
+ 
+@@ -1553,8 +1598,9 @@ def main():
+             if name not in mods: raise Error(f'--mod-patches {name}=...: {name} is not in the module list ({" ".join(mods)})')
+             srcs[name] = apply_mod_patches(name, srcs[name], dirs, out, patched.setdefault(name, []))
+         # the patches go onto the module before anything reads it for the rewrite, and the branches between modules are worked out from the patched code
+-        xmod_files = cross_module(mods, srcs, set(mod_exefs), patched, out) if mod_exefs or mod_patches_by_name else {}
++        baked = baked_mod_modules(g, mods)
+         if missing := [m for m in mods if not srcs[m].is_file()]: raise Error(f'{exe}: no {", ".join(missing)} (the profile\'s modules are {" ".join(mods)})')
++        xmod_files = cross_module(mods, srcs, set(mod_exefs) | baked, patched, out) if mod_exefs or mod_patches_by_name or baked else {}
+         if not a.keep_code and (zb := [m for m in mods if nso_zbic(srcs[m])]):
+             sys.path.insert(0, str(REPO / 'packer')); import nso   # its ZBIC decoder, checked here so a missing one fails before any work
+             try: ok = nso.zbic_decoder()
+@@ -1591,7 +1637,6 @@ def main():
+             if gaps: raise Error(f'--keep-code: the rewrite step has not finished for {", ".join(gaps)} in {out}: run the rewrite step again')
+             print('  modules kept as they are (--keep-code)')
+         else:
+-            work = folder.parent / f'{app:016X}-work'
+             game_nros = collect_nros(exe, romfs, work, a.in_process)
+             modnros, modnro_rows = mod_nros(a.mod_nro)   # NROs from mods
+             nros = game_nros | modnros
+@@ -1599,18 +1644,20 @@ def main():
+                 rewrite(sys.executable, srcs | nros, out, max(1, a.j), g, a.in_process, xmod_files)   # xmod_files
+                 for _m, _src in (srcs | nros).items():   # what each module was made from, for the next build's rewrite_reuse.keep (issue #120)
+                     if _m not in (xmod_files or {}): pn_reuse().record(_m, _src, out, g, REWRITER)
+-                rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched), xmod_files)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/; none of a mod's modules
++                rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched) | baked, xmod_files)
+             finally: shutil.rmtree(out / '.nup-src', ignore_errors=True)   # the module copies a NUP game's rewrite read (rewriter_src)
+             place_nros(nro_manifest(work, game_nros), out, modnro_rows)   # modnro_rows. A refused-only collection too (nro_manifest)
+         if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+         if a.keep_code:
+-            coll = collected_nros(folder.parent / f'{app:016X}-work')   # the collected NROs the keys were made from, when this machine collected them
++            coll = collected_nros(work)
+             upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()} | mod_nros(a.mod_nro)[0], out, g, xmod_files)   # | the mods' NROs   # xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
+         shutil.copyfile(g.dir / 'game.tsv', out / 'game.tsv')
+         place_cheats(g, out)
+         # pass DLC RomFS directories for program 0 as well as program n > 0 (e.g. Snowdrop DLC .sdfdata shader slices)
+         guest_vk = verified_guest_bank(g, out, ids.get('main'))  # verify before omitting the NVN translation.
+         shaders = None if guest_vk or a.no_shaders else pack_shaders(a, g, work, out, vdir, (conorig, exe) if a.program else (romfs, exe), indexed_aoc(dlc, app))
++        capture_only = (shaders is None and not guest_vk and not a.no_shaders and
++                        os.environ.get('ROCKNIX_PROVISIONAL_PROFILE') == str(g.dir))
+         scenes = scene_overlays(g, romfs, out)
+         ready = variant_overlays(g, romfs, out, ids)   # complete variants and their game data (pack.tsv variant rows)
+         ui = ui_overlay(g, romfs, out)
+@@ -1624,6 +1671,7 @@ def main():
+                 # program n > 0: which program it is, the application (its save and add-ons), and each program index's RomFS (DM_ROMFS_PROGRAM_<i>: 0 is the game's, "conorig")
+                 *([('program', str(a.program)), ('application', f'{app0:016X}'), ('romfs_program', f'0\t{rel(conorig)}'), ('romfs_program', f'{a.program}\t{rel(romfs)}')] if a.program else []),
+                 *([('program', str(nup_program)), ('application', f'{app0:016X}'), ('romfs_program', f'{nup_program}\t{rel(romfs)}')] if nup_program else []),   # a .nup of program N: its save and add-ons are the application's
++                *([('rocknix_capture_only', 'glslc')] if capture_only else []),
+                 *([('shaders', shaders.relative_to(out).as_posix())] if shaders else []), *[('scene_res', f'{n}\t{p}') for n, p in scenes], *[('variant', f'{v}\t{p}') for v, p in ready], *([('ui_shape', ui)] if ui else []), ('packer', commit()), *([('made_by', a.made_by)] if a.made_by else []), *contract_rows(out, mods, shaders)]   # variant rows
+         stage('listing the build\'s files')
+         tmp = out / 'pack.tsv.partial'
+diff --git a/tests/test_peanuts_build.py b/tests/test_peanuts_build.py
+index 9b1d237..0fc53b2 100644
+--- a/tests/test_peanuts_build.py
++++ b/tests/test_peanuts_build.py
+@@ -81,7 +81,7 @@ class Build(unittest.TestCase):
+                 '0100F43008C44000': 'oodle', '01009720213B0000': 'oodle', '0100AD80208A8000': 'oodle', '0100606026F12000': 'oodle',
+                 '0100F7E00C70E000': 'oodle', '010069C01AB82000': 'oodle', '01005270232F2000': 'oodle', '01003E601E324000': 'unreal',
+                 '0100A7C01B792000': 'oodle', '0100739018020000': 'unreal', '0100F4300BF2C000': 'refuse',
+-                '0100B1A00D8CE000': 'oodle'}
++                '0100B1A00D8CE000': 'oodle', '0100B8A026F14000': 'oodle'}
+ 
+     def test_pc_build_files(self):
+         """Every pc_build.tsv has a valid decode row, and the files are exactly the games the PC builder handled before the move"""

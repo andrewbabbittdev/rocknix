@@ -1,0 +1,24 @@
+diff --git a/linux/host/CMakeLists.txt b/linux/host/CMakeLists.txt
+--- a/linux/host/CMakeLists.txt
++++ b/linux/host/CMakeLists.txt
+@@ -69,6 +69,11 @@ if(NX_LSFG)
+   file(GLOB LSFG_C CONFIGURE_DEPENDS ${GFX}/vk_android/lsfg/*.c)
+   list(APPEND GFX_C ${LSFG_C})
+ endif()
++set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
++set(ZEROFG_VULKAN_HEADERS_DIR ${TP}/vulkan-headers/include CACHE PATH "" FORCE)
++add_subdirectory(${TP}/zerofg ${CMAKE_CURRENT_BINARY_DIR}/zerofg EXCLUDE_FROM_ALL)
++target_compile_options(zerofg PRIVATE -O2 -w -fvisibility=hidden)
++list(APPEND GFX_C ${GFX}/vk_android/zerofg/zerofg_c.cc)
+ # PEANUTS begin(linux): the mod libraries, as app/host/CMakeLists.txt makes them: libpn_mod_<name>.so per engine/mods/<name>, which engine/host/hle_mod.c opens by
+ # name for an observation gate nothing else serves (Mario Kart 8 Deluxe's CTGP cups and HUD since 0.2.0: without them the game crashed after a second). The
+ # AppImage carries them in usr/bin/lib, the host's RUNPATH, where dlopen finds them
+@@ -131,6 +136,8 @@ endif()
+ # tls_slot.c first: its variable must be the first of the executable's thread-local block (linux/host/tls_slot.c)
+ add_executable(nxhost ${CMAKE_CURRENT_SOURCE_DIR}/tls_slot.c ${CMAKE_CURRENT_SOURCE_DIR}/main_linux.c ${CMAKE_CURRENT_SOURCE_DIR}/front_sdl.c ${CMAKE_CURRENT_SOURCE_DIR}/rocknix_text_input.c ${HOST_C} ${GFX_C} ${SHIM_C} ${ASM_OUT} ${GAME_H} ${SEED_H})
+ add_dependencies(nxhost nxhost_seed)
++target_compile_definitions(nxhost PRIVATE NX_ZEROFG)
++target_link_libraries(nxhost PRIVATE zerofg::zerofg)
+ target_link_libraries(nxhost PRIVATE peanuts_rt)   # PEANUTS(linux): the companion runtime (C++)
+ set_target_properties(nxhost PROPERTIES LINKER_LANGUAGE CXX)   # PEANUTS(linux): link with the C++ driver so libstdc++ comes in (the host is C)
+ set_target_properties(nxhost PROPERTIES OUTPUT_NAME nxhost_${GAME})
