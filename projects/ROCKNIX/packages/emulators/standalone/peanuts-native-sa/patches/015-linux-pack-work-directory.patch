@@ -1,0 +1,43 @@
+diff --git a/scripts/pack_android.py b/scripts/pack_android.py
+--- a/scripts/pack_android.py
++++ b/scripts/pack_android.py
+@@ -1626,7 +1626,6 @@ def pack(a):
+             if gaps: raise Error(f'--keep-code: the rewrite step has not finished for {", ".join(gaps)} in {out}: run the rewrite step again')
+             print('  modules kept as they are (--keep-code)')
+         else:
+-            work = folder.parent / f'{app:016X}-work'
+             game_nros = collect_nros(exe, romfs, work, a.in_process)
+             modnros, modnro_rows = mod_nros(a.mod_nro)   # PEANUTS: NROs from mods
+             nros = game_nros | modnros
+@@ -1639,7 +1638,7 @@ def pack(a):
+             place_nros(nro_manifest(work, game_nros), out, modnro_rows)   # PEANUTS: modnro_rows. A refused-only collection too (nro_manifest)
+         if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+         if a.keep_code:
+-            coll = collected_nros(folder.parent / f'{app:016X}-work')   # the collected NROs the keys were made from, when this machine collected them
++            coll = collected_nros(work)   # the collected NROs the keys were made from, when this machine collected them
+             upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()} | mod_nros(a.mod_nro)[0], out, g, xmod_files)   # PEANUTS: | the mods' NROs   # PEANUTS: xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
+         shutil.copyfile(g.dir / 'game.tsv', out / 'game.tsv')
+         place_cheats(g, out)
+diff --git a/dm/tools/tests/test_nup.py b/dm/tools/tests/test_nup.py
+--- a/dm/tools/tests/test_nup.py
++++ b/dm/tools/tests/test_nup.py
+@@ -250,4 +250,19 @@
+ class Tools(Fixture):
++    def test_pack_work_follows_output(self):
++        try: import capstone, lz4.block
++        except ImportError: self.skipTest('no capstone / lz4')
++        import pack_android
++        out = self.root / 'elsewhere' / f'{TID:016X}-work' / 'android-pack'
++        argv = ['pack_android.py', str(self.nup), '--out', str(out), '--no-shaders', '--in-process']
++        seen = []
++        def capture(exe, romfs, work, in_process):
++            seen.append(work)
++            raise RuntimeError('captured')
++        with mock.patch.object(sys, 'argv', argv), mock.patch.object(pack_android, 'collect_nros', capture), \
++             mock.patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(RuntimeError, 'captured'):
++            pack_android.main()
++        self.assertEqual(seen, [out.parent])
++
+     def test_pack_dump_scan(self):
+         app, vers, dlc = pack_dump.scan(self.nup)
+         self.assertEqual((app, {v: str(p) for v, p in vers.items()}, {t: str(p) for t, p in dlc.items()}),

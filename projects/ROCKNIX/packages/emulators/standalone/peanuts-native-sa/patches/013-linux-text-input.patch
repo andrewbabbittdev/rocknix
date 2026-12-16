@@ -1,0 +1,36 @@
+Subject: linux: connect the software keyboard callback
+
+diff --git a/linux/host/CMakeLists.txt b/linux/host/CMakeLists.txt
+--- a/linux/host/CMakeLists.txt
++++ b/linux/host/CMakeLists.txt
+@@ -88,7 +88,7 @@ add_custom_command(OUTPUT ${SCHEMA_H}
+   COMMAND ${Python3_EXECUTABLE} ${PROFILE_DIR}/gen_runtime_profile.py schema-stamp ${SCHEMA_H}
+   DEPENDS ${PROFILE_DIR}/gen_runtime_profile.py ${ROOT}/dm/games/game.py)
+ # tls_slot.c first: its variable must be the first of the executable's thread-local block (linux/host/tls_slot.c)
+-add_executable(nxhost ${CMAKE_CURRENT_SOURCE_DIR}/tls_slot.c ${CMAKE_CURRENT_SOURCE_DIR}/main_linux.c ${CMAKE_CURRENT_SOURCE_DIR}/front_sdl.c ${HOST_C} ${GFX_C} ${ROOT}/dm/peanuts/peanuts_audiosync.c ${ROOT}/dm/peanuts/peanuts_audiovoice.c ${SHIM_C} ${ASM_OUT} ${PROFILE_DIR}/profile_rt.c ${SCHEMA_H})
++add_executable(nxhost ${CMAKE_CURRENT_SOURCE_DIR}/tls_slot.c ${CMAKE_CURRENT_SOURCE_DIR}/main_linux.c ${CMAKE_CURRENT_SOURCE_DIR}/front_sdl.c ${CMAKE_CURRENT_SOURCE_DIR}/rocknix_text_input.c ${HOST_C} ${GFX_C} ${ROOT}/dm/peanuts/peanuts_audiosync.c ${ROOT}/dm/peanuts/peanuts_audiovoice.c ${SHIM_C} ${ASM_OUT} ${PROFILE_DIR}/profile_rt.c ${SCHEMA_H})
+ set_target_properties(nxhost PROPERTIES OUTPUT_NAME nxhost_peanuts)
+ target_include_directories(nxhost BEFORE PRIVATE ${SHIM}/include)
+ # SDL3 (window, gamepads, audio): headers and library of the target system copied into linux/sysroot, else SDL3 built from source (linux/build.sh)
+diff --git a/linux/host/front_sdl.c b/linux/host/front_sdl.c
+--- a/linux/host/front_sdl.c
++++ b/linux/host/front_sdl.c
+@@ -16,6 +16,8 @@
+ #include <unistd.h>
+ #include "android/input_android.h"
+-
++
++int rocknix_text_input(void *, const char *, const char *, const char *, const char *, int, int, char *, int);
++
+ static ANativeWindow g_anw;
+ static SDL_Window *g_win;
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -121,7 +123,7 @@ static void *front_thread(void *arg) {
+         g_win = SDL_CreateWindow("Banana Native", w, h, fl);
+     }
+     pthread_mutex_lock(&g_mu);
+-    if (g_win) { size_update(); g_anw.surface = g_win; g_anw.kind = 1; g_ready = 1; fprintf(stderr, "[front] SDL %s window %dx%d\n", SDL_GetCurrentVideoDriver(), g_anw.width, g_anw.height); }
++    if (g_win) { size_update(); g_anw.surface = g_win; g_anw.kind = 1; nxhost_text_input_callback(rocknix_text_input, NULL); g_ready = 1; fprintf(stderr, "[front] SDL %s window %dx%d\n", SDL_GetCurrentVideoDriver(), g_anw.width, g_anw.height); }
+     else {   // a game nobody sees and nobody can close is worse than none: the reason is logged with the display environment and the host ends (NX_NO_WINDOW_OK=1 runs on)
+         const char *e[] = {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SDL_VIDEODRIVER", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE"};
+         fprintf(stderr, "[RED] [front] no window (%s)\n", SDL_GetError());

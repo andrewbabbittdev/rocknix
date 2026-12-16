@@ -1,0 +1,39 @@
+diff --git a/linux/host/main_linux.c b/linux/host/main_linux.c
+--- a/linux/host/main_linux.c
++++ b/linux/host/main_linux.c
+@@ -3,7 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdint.h>
+-struct ANativeWindow;
++#include <android/native_window.h>
+ int nxhost_main(int argc, char **argv);
+ int nxhost_vk_selftest(struct ANativeWindow *w, int frames);
+ void *nx_tls_slot_app_addr(void);
+@@ -21,6 +21,26 @@ int nx_linux_entry(int argc, char **argv) {
+         return r;
+     }
+     struct ANativeWindow *w = nx_linux_window(); if (w) nxhost_set_window(w);
++    const char *fill = getenv("ROCKNIX_PEANUTS_FILL");
++    if (fill && !strcmp(fill, "1")) {
++        int width = ANativeWindow_getWidth(w), height = ANativeWindow_getHeight(w);
++        if (width <= 0 || height <= 0) {
++            fprintf(stderr, "[RED] screen fill: window size unavailable\n");
++            return 3;
++        }
++        double ratio = (double)width / height;
++        if (ratio / (16.0 / 9.0) > 0.96 && ratio / (16.0 / 9.0) < 1.04) {
++            unsetenv("DM_VK_PICTURE_ASPECT");
++        } else {
++            if (ratio < 0.8) { width = 4; height = 5; }
++            if (ratio > 3.99) { width = 399; height = 100; }
++            char aspect[32];
++            snprintf(aspect, sizeof aspect, "%d:%d", width, height);
++            if (setenv("DM_VK_PICTURE_ASPECT", aspect, 1)) {
++                perror("screen fill"); return 3;
++            }
++        }
++    }
+     return nxhost_main(argc, argv);
+ }
+ #undef main

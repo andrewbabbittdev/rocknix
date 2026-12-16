@@ -1,0 +1,118 @@
+diff --git a/scripts/pack_android.py b/scripts/pack_android.py
+--- a/scripts/pack_android.py
++++ b/scripts/pack_android.py
+@@ -1395,7 +1395,8 @@
+     if str(REPO / 'dm/tools') not in sys.path: sys.path.insert(0, str(REPO / 'dm/tools'))
+     import nso_match
+     out = set()
+-    for pp in (g.dir / 'patches.tsv', g.dir / 'patches.py'):
++    names = ('patches.tsv',) if os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1' else ('patches.tsv', 'patches.py')
++    for pp in (g.dir / name for name in names):
+         if pp.is_file(): out |= {(v, b) for v, builds in nso_match.load_patch_file(str(pp)).get('VARIANT_CUTS', {}).items() for b in builds}
+     return out
+ 
+diff --git a/dm/tools/patch_nso.py b/dm/tools/patch_nso.py
+--- a/dm/tools/patch_nso.py
++++ b/dm/tools/patch_nso.py
+@@ -137,10 +137,12 @@
+ # The selected profile: DM_GAME's folder name (pack_android.py, build_ipa_from_nsp.py and regress.py set it to the title ID). Without DM_GAME no game is selected and only
+ # sdk_patches.py is loaded (every caller that rewrites a game sets it; the rewriter's unit tests on made-up modules do not)
+ PATCH_GAME = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
+-PATCH_FILES += [p for f in ('patches.tsv', 'patches.py') for p in [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games', PATCH_GAME, f)] if PATCH_GAME and os.path.isfile(p)]
++CUSTOM_PROFILE = os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1'
++if not CUSTOM_PROFILE:
++    PATCH_FILES += [p for f in ('patches.tsv', 'patches.py') for p in [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games', PATCH_GAME, f)] if PATCH_GAME and os.path.isfile(p)]
+ # Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional or derived profile of a game) may have
+ # a patches.tsv and patches.py of the selected profile too; they are loaded after the repository's, under the same rule (a build ID claimed twice stops the rewrite)
+-PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and PATCH_GAME for f in ('patches.tsv', 'patches.py') for p in [os.path.join(d, PATCH_GAME, f)] if os.path.isfile(p)]
++PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and PATCH_GAME for f in (('patches.tsv',) if CUSTOM_PROFILE else ('patches.tsv', 'patches.py')) for p in [os.path.join(d, PATCH_GAME, f)] if os.path.isfile(p)]
+ patch_paths = {}
+ for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
+ PATCH_FILES = list(patch_paths.values())
+@@ -159,7 +161,8 @@
+                 continue
+             if kind == 'MATCH_CUTS':
+                 profile = os.path.basename(os.path.dirname(path))
+-                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
++                roots = ([] if CUSTOM_PROFILE else [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')])
++                roots += [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
+                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
+                 if getattr(m, kind, {}):   # repository rules win for derived profiles; otherwise use the first external root
+diff --git a/dm/peanuts/reuse/rewrite_reuse.py b/dm/peanuts/reuse/rewrite_reuse.py
+--- a/dm/peanuts/reuse/rewrite_reuse.py
++++ b/dm/peanuts/reuse/rewrite_reuse.py
+@@ -102,8 +102,11 @@
+     tools = REPO / 'dm/tools'
+     out = [tools / 'sdk_patches.py']
+     if game_id:
+-        for d in [REPO / 'dm/games'] + [Path(d) for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]:
+-            out += [d / game_id / f for f in ('patches.tsv', 'patches.py') if (d / game_id / f).is_file()]
++        custom = os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1'
++        roots = [] if custom else [REPO / 'dm/games']
++        roots += [Path(d) for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
++        for d in roots:
++            out += [d / game_id / f for f in (('patches.tsv',) if custom else ('patches.tsv', 'patches.py')) if (d / game_id / f).is_file()]
+     seen, uniq = set(), []
+     for p in out:
+         r = os.path.realpath(p)
+@@ -131,7 +134,8 @@
+     bid = build_id(src_bytes)
+     if bid is None: return None
+     registered, touching = False, {}
+-    own = [p for p in (Path(g.dir) / 'patches.tsv', Path(g.dir) / 'patches.py') if p.is_file()]
++    names = ('patches.tsv',) if os.environ.get('ROCKNIX_CUSTOM_PROFILE') == '1' else ('patches.tsv', 'patches.py')
++    own = [Path(g.dir) / f for f in names if (Path(g.dir) / f).is_file()]
+     for p in patch_files(Path(g.dir).name) + own:
+         try: t = tables(p)
+         except Exception: return None   # a patch file that does not load: patch_nso.py would stop; nothing is kept
+@@ -210,7 +214,7 @@
+ def _registered(src_bytes, g):
+     """Whether a patch file (or the game profile's own) registers the module's build (its CUTS): patch_nso.py then writes no <module>.match.tsv"""
+     bid, own = build_id(src_bytes), Path(g.dir) / 'patches.py'
+-    try: return bid is not None and any(bid in tables(p)['CUTS'] for p in patch_files(Path(g.dir).name) + ([own] if own.is_file() else []))
++    try: return bid is not None and any(bid in tables(p)['CUTS'] for p in patch_files(Path(g.dir).name) + ([own] if own.is_file() and os.environ.get('ROCKNIX_CUSTOM_PROFILE') != '1' else []))
+     except Exception: return False
+ 
+ 
+diff --git a/dm/tools/tests/test_patches.py b/dm/tools/tests/test_patches.py
+--- a/dm/tools/tests/test_patches.py
++++ b/dm/tools/tests/test_patches.py
+@@ -225,6 +225,37 @@
+         (d / 'patches.tsv').write_text('format\t1\n' + ''.join(r + '\n' for r in rows))
+         return d / 'patches.tsv'
+ 
++    def test_custom_profile_excludes_builtin_and_python(self):
++        bid = '5e' * 16
++        self.patch_file(self.tools.parent / 'games', "raise AssertionError('built-in patch loaded')\n")
++        self.patch_file(self.external, "raise AssertionError('custom Python loaded')\n")
++        self.table_file(self.external, [f'cut\t{bid}\t0x10\t1f2003d5\t00000000\tcustom'])
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'):
++            tables, _ = self.registry()
++        self.assertEqual(tables['CUTS'][bid], [(0x10, '1f2003d5', '00000000', 'custom')])
++
++    def test_custom_profile_match_rules_override_builtin(self):
++        self.table_file(self.tools.parent / 'games', [])
++        self.table_file(self.external, ['match\tmain\tr\t8\t' + 'ab' * 32, 'match_cut\t0x0\t1f2003d5\t00000000\twhy'])
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'):
++            self.assertIn(self.gid, self.registry()[0]['MATCH_CUTS'])
++
++    def test_custom_variant_and_reuse_never_load_python(self):
++        self.table_file(self.external, [])
++        self.patch_file(self.external, "raise AssertionError('custom Python loaded')\n")
++        g = game.Game(self.external / self.gid)
++        modules = []
++        for name, path in (('pack_android', 'scripts/pack_android.py'), ('rewrite_reuse', 'dm/peanuts/reuse/rewrite_reuse.py')):
++            spec = importlib.util.spec_from_file_location(name, REPO / path)
++            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
++            modules.append(module)
++        pack, reuse = modules
++        src = b'NSO0' + bytes(0x3c) + bytes.fromhex('5e' * 16)
++        with mock.patch.dict(os.environ, ROCKNIX_CUSTOM_PROFILE='1'), mock.patch.object(reuse, 'patch_files', return_value=[]):
++            self.assertEqual(pack.variant_cut_builds(g), set())
++            self.assertIsNotNone(reuse.part('main', src, g, []))
++            self.assertFalse(reuse._registered(src, g))
++
+     def test_table_file_beside_the_code(self):
+         # the data rows and the code of one profile are merged into the same tables (a build may be in both files, for different tables)
+         bid = '5e' * 16

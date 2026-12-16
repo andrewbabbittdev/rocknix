@@ -1,0 +1,34 @@
+diff --git a/dm/gfx/tools/unityfs.py b/dm/gfx/tools/unityfs.py
+--- a/dm/gfx/tools/unityfs.py
++++ b/dm/gfx/tools/unityfs.py
+@@ -64,8 +64,10 @@ def _parse_bundle_header(f):
+         hdr += more
+     size, csz, usz, flags = struct.unpack_from('>qIII', hdr, p); p += 20
+     if fmt >= 7: p = (p + 15) & ~15
++    if size < p or size > fsize or csz > size - p:
++        raise ValueError('UnityFS: bundle size or block information out of bounds')
+     if flags & 0x80:
+-        f.seek(fsize - csz)
++        f.seek(size - csz)
+         info_raw = _read_exact(f, csz)
+     else:
+         f.seek(p)
+diff --git a/dm/gfx/tests/test_unity_stream.py b/dm/gfx/tests/test_unity_stream.py
+--- a/dm/gfx/tests/test_unity_stream.py
++++ b/dm/gfx/tests/test_unity_stream.py
+@@ -123,3 +123,15 @@ class UnityStreamTests(unittest.TestCase):
++    def test_trailing_data_is_not_block_info(self):
++        payload = serialized_blob()
++        for comp in ((0, 2) if lz4_block is not None else (0,)):
++            with self.subTest(comp=comp):
++                bundle = build_bundle([('level0', payload)], comp=comp, trailing_info=True)
++                self.assertEqual(unityfs.bundle_files(bundle + b'extra data'), [('level0', payload)])
++
++    def test_truncated_bundle_is_refused(self):
++        bundle = build_bundle([('level0', serialized_blob())], trailing_info=True)
++        with self.assertRaisesRegex(ValueError, 'bundle size'):
++            unityfs.bundle_files(bundle[:-1])
++
+     def test_header_crossing_block_boundary_and_fmt7_padding(self):
+         pad = b'x' * 112   # puts ser1 header at offset 112..160 across the 128-byte block boundary
+         ser1 = serialized_blob(0x100, ver=21)

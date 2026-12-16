@@ -1,0 +1,65 @@
+diff --git a/scripts/pack_android.py b/scripts/pack_android.py
+--- a/scripts/pack_android.py
++++ b/scripts/pack_android.py
+@@ -580,6 +580,13 @@
+     return out_mods, out_srcs
+ 
+ 
++def baked_mod_modules(g, mods):
++    baked = set(g.words('baked_mod_modules', ''))
++    if unknown := sorted(baked - set(mods)):
++        raise Error(f'baked mod modules not in the module list: {", ".join(unknown)}')
++    return baked
++
++
+ def apply_mod_patches(name, src, patch_dirs, out, changed=None):
+     """src (a module's NSO path, stock or --mod-exefs-overridden) with name's exefs_patches applied (dm/tools/patch_ips.py's own IPS/IPS32 layer),
+     before the rewrite reads it - patch_nso.py's CUTS assert the module's original bytes and would otherwise abort on a mod's own edits. patch_dirs:
+@@ -1584,10 +1591,11 @@
+         for name, dirs in mod_patches_by_name.items():
+             if name not in mods: raise Error(f'--mod-patches {name}=...: {name} is not in the module list ({" ".join(mods)})')
+             srcs[name] = apply_mod_patches(name, srcs[name], dirs, out, patched.setdefault(name, []))
++        baked = baked_mod_modules(g, mods)
++        if missing := [m for m in mods if not srcs[m].is_file()]: raise Error(f'{exe}: no {", ".join(missing)} (the profile\'s modules are {" ".join(mods)})')
+         # the patches go onto the module before anything reads it for the rewrite, and the branches between modules are worked out from the patched code
+-        xmod_files = cross_module(mods, srcs, set(mod_exefs), patched, out) if mod_exefs or mod_patches_by_name else {}
++        xmod_files = cross_module(mods, srcs, set(mod_exefs) | baked, patched, out) if mod_exefs or mod_patches_by_name or baked else {}
+         # PEANUTS end
+-        if missing := [m for m in mods if not srcs[m].is_file()]: raise Error(f'{exe}: no {", ".join(missing)} (the profile\'s modules are {" ".join(mods)})')
+         if not a.keep_code and (zb := [m for m in mods if nso_zbic(srcs[m])]):
+             sys.path.insert(0, str(REPO / 'dm/tools')); import nso   # its ZBIC decoder, checked here so a missing one fails before any work
+             try: ok = nso.zbic_decoder()
+@@ -1634,6 +1642,6 @@
+                 for _m, _src in (srcs | nros).items():   # PEANUTS: what each module was made from, for the next build's rewrite_reuse.keep (issue #120)
+                     if _m not in (xmod_files or {}): pn_reuse().record(_m, _src, out, g, REWRITER)
+-                rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched), xmod_files)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/; PEANUTS: none of a mod's modules
++                rewrite_variants(sys.executable, srcs, out, g, a.in_process, set(mod_exefs) | set(patched) | baked, xmod_files)   # game.tsv variant rows (a native 4:3 mod) into <pack>/<variant>/; PEANUTS: none of a mod's modules
+             finally: shutil.rmtree(out / '.nup-src', ignore_errors=True)   # the module copies a NUP game's rewrite read (rewriter_src)
+             place_nros(nro_manifest(work, game_nros), out, modnro_rows)   # PEANUTS: modnro_rows. A refused-only collection too (nro_manifest)
+         if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+diff --git a/dm/tools/tests/test_pack_android_mods.py b/dm/tools/tests/test_pack_android_mods.py
+--- a/dm/tools/tests/test_pack_android_mods.py
++++ b/dm/tools/tests/test_pack_android_mods.py
+@@ -72,6 +72,22 @@
+         self.assertEqual(mods, ['main', 'subsdk0', 'subsdk9', 'sdk'])   # where the console loads it (dm/tools/xmod.py insert)
+ 
+ 
++class BakedModModules(unittest.TestCase):
++    def test_profile_modules_are_used_for_cross_module_scanning(self):
++        class Profile:
++            def words(self, key, default): return ['main', 'subsdk1'] if key == 'baked_mod_modules' else default.split()
++
++        self.assertEqual(pa.baked_mod_modules(Profile(), ['main', 'subsdk0', 'subsdk1', 'sdk']), {'main', 'subsdk1'})
++        with self.assertRaises(pa.Error):
++            pa.baked_mod_modules(Profile(), ['main', 'subsdk0', 'sdk'])
++
++    def test_profile_without_baked_modules_is_unchanged(self):
++        class Profile:
++            def words(self, key, default): return default.split()
++
++        self.assertEqual(pa.baked_mod_modules(Profile(), ['main', 'sdk']), set())
++
++
+ class ApplyModPatches(unittest.TestCase):
+     def test_no_matching_patch_returns_the_source_unchanged(self):
+         with tempfile.TemporaryDirectory() as d:
