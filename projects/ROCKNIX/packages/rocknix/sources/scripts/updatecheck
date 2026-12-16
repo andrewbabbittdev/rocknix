@@ -1,0 +1,39 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
+
+. /etc/profile
+
+RELEASES_URL="https://api.github.com/repos/${GIT_ORGANIZATION}/${GIT_REPO}/releases"
+FORCE="$(get_setting updates.force)"
+RELEASE_DATA="$(mktemp)"
+trap 'rm -f "$RELEASE_DATA"' EXIT
+
+if ! ip route | grep -q 'default'; then
+    echo no
+    exit 12
+fi
+
+if ! curl -fsSL "$RELEASES_URL" -o "$RELEASE_DATA"; then
+    echo no
+    exit 12
+fi
+
+UPDATE_PACKAGE=$(jq -r --arg prefix "${OS_NAME}-${HW_DEVICE}.${HW_ARCH}-" '
+    [.[] | .assets[].name
+      | select(startswith($prefix) and endswith(".tar"))
+      | ltrimstr($prefix)
+      | sub("\\.tar$"; "")
+      | select(test("^[0-9]+$"))]
+    | sort
+    | last // empty
+' "$RELEASE_DATA")
+
+if [[ -n "$UPDATE_PACKAGE" && "$UPDATE_PACKAGE" =~ ^[0-9]+$ ]] &&
+   { (( UPDATE_PACKAGE > OS_VERSION )) || [[ "$FORCE" == "1" ]]; }; then
+    echo "$UPDATE_PACKAGE"
+    exit 0
+fi
+
+echo no
+exit 12

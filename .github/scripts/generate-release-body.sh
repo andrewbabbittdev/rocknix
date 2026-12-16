@@ -7,6 +7,7 @@
 DATE="${1}"
 LAST_TAG="${2}"
 CHANGELOG_MAX_COUNT="${CHANGELOG_MAX_COUNT:-200}"
+RELEASE_REPO="${GITHUB_REPOSITORY:-andrewbabbittdev/rocknix}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CONFIG_XML="${REPO_ROOT}/projects/ROCKNIX/config.xml"
 
@@ -122,8 +123,8 @@ get_doc_path() {
 
 # --- Generate the release body ---
 
-cat << 'HEADER'
-&nbsp;&nbsp;<img src="https://raw.githubusercontent.com/ROCKNIX/distribution/next/distributions/ROCKNIX/logos/rocknix-logo.png" width=192>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Latest Version](https://img.shields.io/github/release/ROCKNIX/distribution.svg?color=5998FF&label=latest%20version&style=flat-square)](https://github.com/ROCKNIX/distribution/releases/latest) [![Activity](https://img.shields.io/github/commit-activity/m/ROCKNIX/distribution?color=5998FF&style=flat-square)](https://github.com/ROCKNIX/distribution/commits) [![Pull Requests](https://img.shields.io/github/issues-pr-closed/ROCKNIX/distribution?color=5998FF&style=flat-square)](https://github.com/ROCKNIX/distribution/pulls) [![Discord Server](https://img.shields.io/discord/948029830325235753?color=5998FF&label=chat&style=flat-square)](https://discord.gg/seTxckZjJy)
+cat << HEADER
+&nbsp;&nbsp;<img src="https://raw.githubusercontent.com/ROCKNIX/distribution/next/distributions/ROCKNIX/logos/rocknix-logo.png" width=192>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Latest Version](https://img.shields.io/github/release/${RELEASE_REPO}.svg?color=5998FF&label=latest%20version&style=flat-square)](https://github.com/${RELEASE_REPO}/releases/latest) [![Activity](https://img.shields.io/github/commit-activity/m/${RELEASE_REPO}?color=5998FF&style=flat-square)](https://github.com/${RELEASE_REPO}/commits) [![Pull Requests](https://img.shields.io/github/issues-pr-closed/${RELEASE_REPO}?color=5998FF&style=flat-square)](https://github.com/${RELEASE_REPO}/pulls) [![Discord Server](https://img.shields.io/discord/948029830325235753?color=5998FF&label=chat&style=flat-square)](https://discord.gg/seTxckZjJy)
 #
 ROCKNIX is a community developed Linux distribution for handheld gaming devices.  Our goal is to produce an operating system that has the features and capabilities that we need, and to have fun as we develop it.
 
@@ -191,7 +192,7 @@ for device in ${devices}; do
       doc_link="[documentation](${doc_path})"
     fi
 
-    echo "| **${description}** | [${img_file}](https://github.com/ROCKNIX/distribution/releases/download/${DATE}/${img_file}) | ${doc_link} |"
+    echo "| **${description}** | [${img_file}](https://github.com/${RELEASE_REPO}/releases/download/${DATE}/${img_file}) | ${doc_link} |"
   done
 done
 
@@ -224,7 +225,7 @@ for device in ${devices}; do
     fi
   done
   update_file=$(get_update_filename "${device}")
-  echo "| **${all_descriptions}** | [${update_file}](https://github.com/ROCKNIX/distribution/releases/download/${DATE}/${update_file}) |"
+  echo "| **${all_descriptions}** | [${update_file}](https://github.com/${RELEASE_REPO}/releases/download/${DATE}/${update_file}) |"
 done
 
 cat << FOOTER
@@ -263,7 +264,7 @@ cat << FOOTER
 * [Donating to ROCKNIX](https://rocknix.org/donations/)
 
 
-**Full Changelog**: https://github.com/ROCKNIX/distribution/compare/${LAST_TAG}...${DATE}
+**Full Changelog**: https://github.com/${RELEASE_REPO}/compare/${LAST_TAG}...${DATE}
 FOOTER
 
 if [ -n "${LAST_TAG}" ]; then
@@ -274,7 +275,7 @@ if [ -n "${LAST_TAG}" ]; then
     if [ "${total_commits}" -gt "${CHANGELOG_MAX_COUNT}" ] 2>/dev/null; then
       omitted_commits=$((total_commits - CHANGELOG_MAX_COUNT))
       printf -- "\n- %s commits omitted\n" "${omitted_commits}"
-      printf -- "- Full changelog: https://github.com/ROCKNIX/distribution/compare/%s...%s\n" "${LAST_TAG}" "${DATE}"
+      printf -- "- Full changelog: https://github.com/%s/compare/%s...%s\n" "${RELEASE_REPO}" "${LAST_TAG}" "${DATE}"
     fi
   else
     bash "$(dirname "$0")/generate-changelog.sh" "${LAST_TAG}..HEAD"

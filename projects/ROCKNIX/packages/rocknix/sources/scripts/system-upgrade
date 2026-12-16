@@ -1,0 +1,87 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (C) 2024-present ROCKNIX (https://github.com/ROCKNIX)
+
+. /etc/profile
+
+RELEASES_URL="https://api.github.com/repos/${GIT_ORGANIZATION}/${GIT_REPO}/releases"
+UPDATE_PATH="/storage/.update"
+UPDATE_PREFIX="${OS_NAME}-${HW_DEVICE}.${HW_ARCH}"
+
+get_release_list() {
+    curl -fsSL "$RELEASES_URL" |
+        jq -r '.[] | select(.tag_name != "ccache") | .tag_name' |
+        head -n 10
+}
+
+get_changelog() {
+    mkdir -p /storage/.cache
+    if ! curl -fsSL "$RELEASES_URL" |
+        jq -r '[.[] | select(.tag_name != "ccache")][0].body // "No changelog available."' > /storage/.cache/changelog; then
+        echo "Unable to fetch the change log. Please check your network connection." \
+            > /storage/.cache/changelog
+    fi
+}
+
+case "$1" in
+    changelog)
+        get_changelog
+        exit
+        ;;
+    releases)
+        get_release_list
+        exit
+        ;;
+    [0-9]*)
+        UPDATE_PACKAGE="$1"
+        FORCE=1
+        ;;
+esac
+
+if ! ip route | grep -q 'default'; then
+    echo "System is offline; cannot continue."
+    exit 1
+fi
+
+if [[ -z "$UPDATE_PACKAGE" ]]; then
+    UPDATE_PACKAGE="$(updatecheck)"
+    if [[ -z "$UPDATE_PACKAGE" || "$UPDATE_PACKAGE" == "no" ]]; then
+        echo "No new updates are available."
+        exit 0
+    fi
+fi
+
+if [[ ! "$UPDATE_PACKAGE" =~ ^[0-9]+$ ]]; then
+    echo "Invalid update version: ${UPDATE_PACKAGE}"
+    exit 1
+fi
+
+mkdir -p "$UPDATE_PATH"
+UPDATE_FILE="${UPDATE_PREFIX}-${UPDATE_PACKAGE}.tar"
+UPDATE_URL="https://github.com/${GIT_ORGANIZATION}/${GIT_REPO}/releases/download/${UPDATE_PACKAGE}"
+
+echo "Fetching ${UPDATE_FILE}"
+if ! curl -fL "${UPDATE_URL}/${UPDATE_FILE}" -o "${UPDATE_PATH}/${UPDATE_FILE}" ||
+   ! curl -fL "${UPDATE_URL}/${UPDATE_FILE}.sha256" -o "${UPDATE_PATH}/${UPDATE_FILE}.sha256"; then
+    rm -f "${UPDATE_PATH:?}/${UPDATE_FILE}" "${UPDATE_PATH:?}/${UPDATE_FILE}.sha256"
+    exit 1
+fi
+
+EXPECTED_SUM="$(awk '{print $1}' "${UPDATE_PATH}/${UPDATE_FILE}.sha256")"
+ACTUAL_SUM="$(sha256sum "${UPDATE_PATH}/${UPDATE_FILE}" | awk '{print $1}')"
+if [[ -z "$EXPECTED_SUM" || "$EXPECTED_SUM" != "$ACTUAL_SUM" ]]; then
+    echo "Update verification failed."
+    rm -f "${UPDATE_PATH:?}/${UPDATE_FILE}" "${UPDATE_PATH:?}/${UPDATE_FILE}.sha256"
+    exit 1
+fi
+
+echo "Update verification successful."
+get_changelog
+if [[ "$FORCE" == "1" ]]; then
+    set_setting updates.force 0
+fi
+
+echo "Rebooting to complete the system upgrade."
+sync
+sleep 3
+reboot

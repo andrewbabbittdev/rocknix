@@ -8,10 +8,10 @@
   HARDENING_SUPPORT="no"
 
 # The name of the parent organization for updates
-  GIT_ORGANIZATION="ROCKNIX"
+  GIT_ORGANIZATION="andrewbabbittdev"
 
 # The name of the github project for updates
-  GIT_REPO="distribution"
+  GIT_REPO="rocknix"
 
 # Name of the Distro to build (full name, without special characters)
   DISTRONAME="ROCKNIX"
