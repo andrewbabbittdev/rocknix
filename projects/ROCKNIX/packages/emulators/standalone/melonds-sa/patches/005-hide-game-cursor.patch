@@ -1,0 +1,18 @@
+Subject: [PATCH] melonDS: allow hiding the game cursor
+
+--- a/src/frontend/qt_sdl/Screen.cpp
++++ b/src/frontend/qt_sdl/Screen.cpp
+@@ -78,2 +78,5 @@ ScreenPanel::ScreenPanel(QWidget* parent) : QWidget(parent)
+     mouseHide = false;
+     mouseHideDelay = 0;
++
++    if (qEnvironmentVariable("DEVICE_MELONDS_HIDE_CURSOR") == QStringLiteral("true"))
++        setCursor(Qt::BlankCursor);
+@@ -405,4 +408,7 @@ bool ScreenPanel::event(QEvent* event)
+ void ScreenPanel::showCursor()
+ {
++    if (qEnvironmentVariable("DEVICE_MELONDS_HIDE_CURSOR") == QStringLiteral("true"))
++        return;
++
+     mainWindow->panel->setCursor(Qt::ArrowCursor);
+     mouseTimer->start();
