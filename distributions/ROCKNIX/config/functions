@@ -79,7 +79,34 @@ clean_es_cache() {
   fi
 }
 
+es_system_enabled() {
+  case "${DEVICE}" in
+    SM8550|SM7675)
+      case "${1}" in
+        3ds|gb|gba|gbc|gamecube|nds|switch|ports|tools) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+}
+
 add_emu_core() {
+  es_system_enabled "${1}" || return 0
+  case "${DEVICE}" in
+    SM8550|SM7675)
+      case "${1}:${2}:${3}" in
+        gb:retroarch:mgba|gbc:retroarch:mgba)
+          set -- "${1}" "${2}" "${3}" true
+          ;;
+        gba:retroarch:mgba|\
+        gamecube:dolphin:dolphin-sa-gc|gamecube:dolphin:dolphin-qt-gc|\
+        nds:melonds:melonds-sa|3ds:azahar:azahar-sa|\
+        switch:peanuts-native:peanuts-native-sa|ports:portmaster:portmaster)
+          ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
   if [ ! -d "${ESTMP}" ]
   then
     mkdir -p "${ESTMP}"
@@ -119,6 +146,7 @@ EOF
 }
 
 add_es_system() {
+  es_system_enabled "${1}" || return 0
   RUNCMD='/usr/bin/runemu.sh %ROM% -P%SYSTEM% --core=%CORE% --emulator=%EMULATOR% --controllers="%CONTROLLERSCONFIG%"'
   if [ -e "${ROOT}/config/emulators/${1}.conf" ]
   then

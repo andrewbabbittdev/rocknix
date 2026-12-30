@@ -104,6 +104,14 @@ case "${ARCH}:${DEVICE}" in
     ;;
 esac
 
+case "${DEVICE}" in
+  SM8550|SM7675)
+    PKG_EMUS="azahar-sa dolphin-sa melonds-sa peanuts-native-sa portmaster"
+    LIBRETRO_CORES="mgba-lr"
+    EMUS_32BIT=""
+    ;;
+esac
+
 # Split building emulators into 2 stages, needed to fit the jobs into the 6 hour GH runner time limit.
 case "${TARGET_TYPE}" in
   cores_only)
@@ -120,6 +128,14 @@ case "${TARGET_TYPE}" in
 esac
 
 install_script() {
+  case "${DEVICE}:${1}" in
+    SM8550:*|SM7675:*)
+      case "${1}" in
+        "Start Azahar.sh"|"Start Dolphin.sh"|"Start MelonDS.sh") ;;
+        *) return ;;
+      esac
+      ;;
+  esac
   if [ ! -d "${INSTALL}/usr/config/modules" ]; then
     mkdir -p ${INSTALL}/usr/config/modules
   fi
